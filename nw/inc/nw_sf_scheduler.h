@@ -26,16 +26,8 @@
 #define SCHDL_REGION_NUM                         (8)     //a super frame is divided into 4 regions for schedule
 #define RF_NUM_IN_REGION                         (32 / SCHDL_REGION_NUM)  //rf number of a region
 
-/*  Uncomment to enable a lightweight MfTDMA-like dynamic data-slot overlay.
- *  When disabled (default), the original static schedule is used unchanged. */
-/* #define DYNAMIC_DATA_SLOT */
-
 void nw_sf_schdl_table_calc(u8 max_num);
 void nw_tx_rx_sf_schdl(u8 regionIdx, u8 rfNumInRegion, u8 isFirst);
-#ifdef DYNAMIC_DATA_SLOT
-void nw_dynamic_slot_get_tx_bitmap(u32 *bitmapOut, u8 rfNum);
-void nw_dynamic_slot_rx_bitmap(u8 srcNodeId, u32 *bitmapIn, u8 rfNum);
-#endif
 #endif  //STATIC_SF_ALLOC
 
 
