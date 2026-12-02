@@ -48,6 +48,9 @@ resourceUnitMapTable.resourceUnitPos[ruIdx] = {
 - `busy=2` 且 `srcNodeId==myNodeId` → `SF_TX_DATA`, `nodeId=dstNodeId`
 - `busy=2` 且 `srcNodeId!=myNodeId` → `SF_RX_DATA`, `nodeId=srcNodeId`
 - `busy=0` → `SF_NO_ACTION`
+- （注1）u8  action;///< 0: no action; 1: rx data; 2: tx data; 3: search beacon(detect pss) 4: tx beacon with pss(sf0); 5: otx - （注2）beacon(sf1); 6: rx beacon; 7: tx ctrl data;
+- （注2）nodeId;///< when rx, nodeId is rxed; when tx, nodeId is destination node Id. 0x3f is broadcast Id.
+   
 
 ## 3. 调度 Timeline（一个 80 ms 周期）
 
@@ -69,6 +72,23 @@ t=80 ms (rf=N+8, sf=0)   下一周期：检测上一周期预分配是否冲突
 ```
 
 > 注：`done_for_currsf` 每 4 帧（40 ms）跑一次，但动态算法只在 `rf % 8 == 0 && sf == 0` 时真正动作，确保一个完整 80 ms FI 传播周期。
+
+## 3.1 随机 RU 搜索起点
+
+为避免多个节点同时从 RU 0 开始扫描、导致前半段 RU 过度拥挤，搜索起点按源/目的节点 ID 打散：
+
+```c
+resourceIdx = (u8)(((myNodeId + dstNodeId) * 7U) % (u8)resourceUnitNum);
+```
+
+- `myNodeId`：本节点 A 的 ID
+- `dstNodeId`：目的邻居 B 的 ID
+- 7 与常见 `resourceUnitNum`（8/16/24/32）均互质，能把不同链路的起点均匀分散到整个 RU 空间。
+
+例如 `resourceUnitNum=24`：
+- A→B：`((1+2)*7) % 24 = 21`，从 RU21 开始扫描
+- A→C：`((1+3)*7) % 24 = 4`，  从 RU4 开始扫描
+- 需求超过 1 个 RU 时继续向后循环，直到扫描完全部 RU。
 
 ## 4. 单个 RU 的状态转换
 
@@ -94,18 +114,18 @@ flowchart TD
     C --> D[换算为 totalDemandDataSfNum RU数]
     E[每 80ms 周期起点 rf%8==0 sf==0] --> F[nw_resource_grant_periodic_update]
     F --> G[更新 ptpLinkValidMap]
-    G --> H[update_resourceAllocateTable 清旧标志]
+    G --> H[update_resourceAllocateTable 清旧标志 + 清 2-hop 视图]
     H --> I[detect_resource_conflict]
-    I --> J[confirm_preAllocate_resource]
-    J --> K[preAllocate_new_resource]
-    K --> L[send_frameInformation 广播 FI]
+    I --> J[confirm_preAllocate_resource 检查 1-hop + 2-hop]
+    J --> K[preAllocate_new_resource 随机起点搜索空闲 RU]
+    K --> L[send_frameInformation 广播 FI + twoHopBitmap]
     L --> M[init_frameInformation]
     M --> N[init_resourceAllocateTable]
     N --> O[update_tx_rx_sf_schdl 刷新 sfAssignMap]
     O --> P[MAC/L1C 按 sfAssignMap 收发]
     Q[RxMac 收到 NW_BANDWIDTH_FI] --> R[RX_NW_BANDWIDTH_FI_RX_IND]
     R --> S[nw_resource_grant_fi_rx_hdl]
-    S --> T[更新 resourceAllocateTable & frameResourceInfos]
+    S --> T[更新 resourceAllocateTable、frameResourceInfos 和 twoHopNodeMap]
 ```
 
 ## 6. 分布式握手：Announce / Confirm / Release
@@ -115,23 +135,45 @@ flowchart TD
 | 阶段 | 本地动作 | FI 中标记 | 邻居行为 |
 |------|----------|-----------|----------|
 | **Announce** | 节点 A 需要给 B 发数据，搜索空闲 RU | `busy=1, src=A, dst=B` | 邻居收到 FI 后在 resourceAllocateTable 中标记该 RU 被 A 预占 |
-| **Confirm** | 下一周期发现该 RU 无其他节点占用 | `busy=2, src=A, dst=B` | 邻居更新为 A 正式占用 |
+| **Confirm** | 下一周期发现该 RU 无 1-hop 且无 2-hop 占用 | `busy=2, src=A, dst=B` | 邻居更新为 A 正式占用 |
 | **Release** | 数据发完或需求下降 | `busy=0` | 邻居释放该 RU 视图 |
 
-### 6.1 冲突示例
+### 6.1 2-hop 视图传播
+
+为抑制隐藏终端，FI 消息额外携带每个 RU 的 **2-hop 占用位图** `twoHopBitmap[32]`：
+
+- **发送 FI 时**：节点把自己听到的 1-hop 声明者集合广播出去。
+  ```c
+  pFImsg->frameResourceInfos.twoHopBitmap[idx] = resourceAllocateTable[idx].reportFiNodeMap;
+  ```
+- **接收 FI 时**：发送者是本节点的 1-hop 邻居，因此发送者自己的 bit 不属于 2-hop，需要排除；剩余 bit 就是 2-hop 占用者。
+  ```c
+  twoHopMap = pMsg->twoHopBitmap[i] & ~(1L << (nodeIdOfFI - 1));
+  pResourceAllocateStatus->twoHopNodeMap |= twoHopMap;
+  ```
+
+这样每个节点维护的 `resourceAllocateTable` 同时包含：
+- `busy/nodeId`：1-hop 视图（谁直接占用了该 RU）
+- `twoHopNodeMap`：2-hop 视图（哪些节点被邻居报告占用该 RU）
+
+### 6.2 冲突示例
 
 ```text
+拓扑：A ←→ B ←→ C（A 与 C 互为 2-hop）
+
 周期 0:
   节点 A: 预占 RU5 (busy=1)
-  节点 C: 也预占 RU5 (busy=1)  ← A 听不到 C，但 B 能听到两者
+  节点 C: 也预占 RU5 (busy=1)
+  节点 B 同时收到 A 和 C 的 FI
 
 周期 8:
-  节点 A 收到 C 的 FI（经 B 转发？不，FI 只传 1-hop）
-  实际上 A 只能听到 1-hop 邻居；若 A 和 C 不是 1-hop，则无法直接检测
-  这是当前未启用 SUPPORT_PTP_OPTIMIZE 的局限
+  A 收到 B 的 FI，其中 twoHopBitmap[RU5] 包含 C
+  → A 发现 RU5 有 2-hop 占用，放弃 RU5
+  C 同理放弃 RU5
+  两者重新选择不冲突的 RU
 ```
 
-> 说明：当前 `SUPPORT_PTP_OPTIMIZE` 被注释掉，冲突检测只基于 1-hop FI。要完全避免隐藏终端，需要启用 2-hop 视图传播。
+> 说明：该机制把冲突检测范围从 1-hop 扩展到 2-hop，等效于 MfTDMA 的 2-hop 复用约束。`SUPPORT_PTP_OPTIMIZE` 仍保持关闭，2-hop 通过新增的 bitmap 字段实现。
 
 ## 7. 多跳示例：A → B → C
 
@@ -182,19 +224,20 @@ sequenceDiagram
 
 | 特性 | 当前实现 | 完整 MfTDMA |
 |------|----------|-------------|
-| 信息广播 | FI 消息 | Beacon + FI |
+| 信息广播 | FI 消息（含 2-hop bitmap） | Beacon + FI |
 | 握手 | 无显式握手，靠 FI 广播 | Announce/Confirm/Release |
-| 冲突检测范围 | 1-hop | 2-hop（含邻居的邻居视图） |
+| 冲突检测范围 | 2-hop | 2-hop（含邻居的邻居视图） |
 | 资源释放 | 本地根据需求释放 | 显式 Release 广播 |
+| 搜索起点 | 按节点 ID 随机打散 | 通常随机或 hash |
 | 抖动抑制 | 无 | 迟滞策略 |
 
 ## 9. 当前局限与后续改进点
 
-1. **2-hop 视图缺失**：未启用 `SUPPORT_PTP_OPTIMIZE`，仅依赖 1-hop FI，隐藏终端可能导致冲突。
-2. **无显式 Release 消息**：资源释放只靠本地 FI 更新，邻居需等待收到新 FI 才能感知，收敛慢。
-3. **需求抖动**：每个周期都按 `totalDemandDataSfNum` 严格分配/释放，可能导致 RU 频繁抢占。
-4. **FI 与控制消息竞争**：FI 放在控制队列，可能与 join confirm 等消息竞争控制子帧资源。
-5. **mcs 固定为 6**：`nw_resource_grant_update_demand()` 暂未使用链路 CQI，字节→RU 换算偏保守。
+1. **无显式 Release 消息**：资源释放只靠本地 FI 更新，邻居需等待收到新 FI 才能感知，收敛慢。
+2. **需求抖动**：每个周期都按 `totalDemandDataSfNum` 严格分配/释放，可能导致 RU 频繁抢占；建议仅在 `demand > granted + 1` 时才新增 RU。
+3. **FI 与控制消息竞争**：FI 放在控制队列，可能与 join confirm 等消息竞争控制子帧资源。
+4. **mcs 固定为 6**：`nw_resource_grant_update_demand()` 暂未使用链路 CQI，字节→RU 换算偏保守。
+5. **2-hop bitmap 大小**：每个 FI 增加 128 字节（32 RU × 4 字节），控制子帧负载变大，高节点密度时需评估控制信道容量。
 
 ## 10. 关键代码路径索引
 
@@ -208,6 +251,9 @@ sequenceDiagram
 | FI 发送 | `nw/src/nw_resource_grant.c` | `send_frameInformation()` |
 | RU→sfAssignMap | `nw/src/nw_resource_grant.c` | `update_tx_rx_sf_schdl()` |
 | 冲突检测/确认/预分配 | `nw/src/nw_resource_grant.c` | `detect_resource_conflict()` / `confirm_preAllocate_resource()` / `preAllocate_new_resource()` |
+| 空闲 RU 搜索（含随机起点 + 2-hop 判据） | `nw/src/nw_resource_grant.c` | `search_available_resource()` |
+| 2-hop bitmap 发送填充 | `nw/src/nw_resource_grant.c` | `send_frameInformation()` |
+| 2-hop bitmap 接收解析 | `nw/src/nw_resource_grant.c` | `update_resourceAllocateTable_rcvFI()` |
 | FI 空口分发 | `mac/src/rx_mac_task.c` | `get_networkSduType()` |
 | FI 消息处理 | `nw/src/nw_task.c` | `case RX_NW_BANDWIDTH_FI_RX_IND` |
 | 周期触发 | `nw/src/nw_access.c` | `done_for_currsf()` |
