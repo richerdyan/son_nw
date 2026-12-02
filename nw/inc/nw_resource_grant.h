@@ -42,6 +42,7 @@ typedef struct
     u8 nodeIdOfFI;            //node id of frame information
     u8 resourceNum;           //number of total resource units
     resourceUnitStatus_t  resourceUnitStatus[MAX_RESOURCE_UNIT_NUM];
+    u32 twoHopBitmap[MAX_RESOURCE_UNIT_NUM]; //2-hop occupancy bitmap for each resource unit
 }frameResourceInfos_t;
 
 // resource request message body
@@ -70,6 +71,7 @@ typedef struct
     u8  nodeIdFromDstFi;      //occpied node id which get from FI of destination node 
     u32 ptpNodeMap;           //map of point to point service flag, bit0 responds to link0 whoes destination is node 0,...
     u32 reportFiNodeMap;      //map of Fis who report this source has been occpied
+    u32 twoHopNodeMap;        //map of 2-hop neighbor nodes reported to occupy this resource
 }resourceAllocateStatus_t;
 
 

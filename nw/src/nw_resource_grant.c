@@ -513,7 +513,9 @@ void confirm_preAllocate_resource()
                     isSuccess = ((!((pResourceAllocateStatus->busy > 0) && (pResourceAllocateStatus->ptpNodeMap & (~(1L << (dstNodeId-1)))))) ...
                                  && (!((pResourceAllocateStatus->busy > 2) && (pResourceAllocateStatus->nodeIdFromDstFi != myNodeId))));
 #else
-                    isSuccess = (pResourceAllocateStatus->nodeId == myNodeId);
+                    /* confirm success only when no 1-hop neighbor claims this RU and
+                     * no 2-hop neighbor is reported to occupy it */
+                    isSuccess = (pResourceAllocateStatus->nodeId == myNodeId) && (pResourceAllocateStatus->twoHopNodeMap == 0);
 #endif 
                     //
                     if(isSuccess){   //confirm pre-allocate resource
@@ -661,8 +663,11 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number/*, u32 *resour
     //initiliazation
     preAllocatedNum = 0;
     resourceMap     = 0;
-    resourceIdx     = startPos;
     myNodeId        = get_own_node_id();
+
+    //spread search start position across RUs based on source/destination node ids
+    //to avoid all nodes scanning from RU 0 and clustering on the same resources
+    resourceIdx = (u8)(((myNodeId + dstNodeId) * 7U) % (u8)resourceUnitNum);
     
     //search each resource unit and judge whether it's available for local node
     for(i = 0; i < resourceUnitNum; i++){
@@ -675,7 +680,8 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number/*, u32 *resour
         //free resource is also available 
         isAvailable = isAvailable || (pResourceAllocateStatus->busy == 0);
 #else
-        isAvailable = (pResourceAllocateStatus->busy == 0);    //only free resource is avilable
+        //RU must be free in 1-hop view and not reported occupied by any 2-hop neighbor
+        isAvailable = (pResourceAllocateStatus->busy == 0) && (pResourceAllocateStatus->twoHopNodeMap == 0);
 #endif  
         if(isAvailable){
             resourceMap = resourceMap | (1 << resourceIdx);
@@ -821,6 +827,14 @@ void release_granted_resource(u8 dstNodeId,u8 number)
     pFImsg = (RX_NW_BANDWIDTH_FI_RX_IND_MSG_S*)(pSduBody->msgbody);
     memcpy(&(pFImsg->frameResourceInfos),&frameResourceInfos,sizeof(frameResourceInfos_t));
 
+    //fill 2-hop bitmap: for each RU, broadcast the set of 1-hop neighbors we heard occupying it
+    {
+        int idx;
+        for(idx = 0; idx < resourceUnitNum; idx++){
+            pFImsg->frameResourceInfos.twoHopBitmap[idx] = resourceAllocateTable[idx].reportFiNodeMap;
+        }
+    }
+
     /* !step 2: send FI to MAC layer */
     put_ctlmsg_inbuff(NW_BANDWIDTH_FI, pSduBody, CTRL_MSG_SIZE(RX_NW_BANDWIDTH_FI_RX_IND_MSG_S));
     
@@ -896,6 +910,7 @@ void init_resourceAllocateTable()
         pResourceAllocateStatus->ptpNodeMap = 0;
         pResourceAllocateStatus->reportFiNodeMap = 0;
         pResourceAllocateStatus->nodeIdFromDstFi = 0;
+        pResourceAllocateStatus->twoHopNodeMap = 0;
 
         //step 3: judge whether it has granted or pre-granted to local node,if it is,update resourceAllocateTable
         for(linkId = 0; linkId < MAX_NODE_NUM; linkId++){  //process each ptpLink
@@ -1070,6 +1085,20 @@ void update_resourceAllocateTable_rcvFI(frameResourceInfos_t *pMsg)
         }
 
     }
+
+    /* update 2-hop occupancy bitmap from neighbor's reported 1-hop view.
+     * The sender is a 1-hop neighbor, so exclude its own bit from the 2-hop map. */
+    {
+        u32 twoHopMap;
+        for(i = 0; i < resourceNum; i++){
+            pResourceAllocateStatus = &resourceAllocateTable[i];
+            twoHopMap = pMsg->twoHopBitmap[i] & ~(1L << (nodeIdOfFI - 1));
+            if(twoHopMap != 0){
+                pResourceAllocateStatus->twoHopNodeMap |= twoHopMap;
+                pResourceAllocateStatus->newFlag = 1;
+            }
+        }
+    }
 }
 
 
@@ -1174,6 +1203,7 @@ void update_resourceAllocateTable_befSendFI()
             pResourceAllocateStatus->ptpNodeMap = 0;
             pResourceAllocateStatus->reportFiNodeMap = 0;
             pResourceAllocateStatus->nodeIdFromDstFi = 0;
+            pResourceAllocateStatus->twoHopNodeMap = 0;
 
         }
 
