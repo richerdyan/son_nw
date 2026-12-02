@@ -1,0 +1,213 @@
+# Mesh 动态时隙调度流程分析（基于 nw_resource_grant.c）
+
+## 1. 帧结构基础
+
+### 1.1 时域分层
+
+| 层级 | 长度 | 说明 |
+|------|------|------|
+| 子帧 (subframe, sf) | 1 ms | 最小调度单元 |
+| 无线帧 (radio frame, rf) | 10 ms = 10 sf | 编号 0~31 |
+| 超帧 (super frame) | 320 ms = 32 rf | 编号累加 |
+| 调度周期 (allocation period) | 80 ms = 8 rf | `ALLOCATION_FRAME_PERIOD = 8` |
+
+### 1.2 每帧子帧划分（默认 ctrlSfConf=1）
+
+```
+rf = N  (10 ms)
+| sf0 | sf1 | sf2 | sf3 | sf4 | sf5 | sf6 | sf7 | sf8 | sf9 |
+|  beacon  | ctrl| ctrl|           data 区域（RU）              |
+|  SF0/SF1 | SF2 | SF3 | RU0 | RU1 | RU2 | ...                 |
+```
+
+- **SF0/SF1**：beacon（每个节点按节点号周期发送，其余节点接收）
+- **SF2~SF(2+ctrlSfConf)**：控制子帧，承载 MSG3、FI、join confirm 等控制消息
+- **数据区**：从 `sf0Num + controlSubFrameNum` 开始，每 2 个子帧组成一个 **RU（Resource Unit）**
+
+默认 `sf0Num=2`, `controlSubFrameNum=ctrlSfConf+1=2`，因此数据区从 SF4 开始：
+- RU0 = SF4~SF5
+- RU1 = SF6~SF7
+- RU2 = SF8~SF9
+- 每帧 3 个 RU，每个调度周期 8 帧 × 3 = 24 个 RU
+
+## 2. 资源单元 RU 与 sfAssignMap 映射
+
+`generate_resourceUnitMapTable()` 建立 RU 到 (rf, sf) 的映射：
+
+```c
+resourceUnitMapTable.resourceUnitPos[ruIdx] = {
+    .frameNum      = 0..7,        // 在调度周期内的帧号
+    .firstSubFrame = 4/6/8,       // RU 起始子帧
+    .numOfSubFrame = 2             // 每个 RU 固定 2 sf
+};
+```
+
+`update_tx_rx_sf_schdl()` 把每个 RU 的状态（free/pre-allocated/allocated）展开到 32 帧的 `sfAssignMap`：
+
+- 同一 RU 在 32 帧内重复 4 次（`32 / 8 = 4`），保证周期性资源。
+- `busy=2` 且 `srcNodeId==myNodeId` → `SF_TX_DATA`, `nodeId=dstNodeId`
+- `busy=2` 且 `srcNodeId!=myNodeId` → `SF_RX_DATA`, `nodeId=srcNodeId`
+- `busy=0` → `SF_NO_ACTION`
+
+## 3. 调度 Timeline（一个 80 ms 周期）
+
+```text
+t=0 ms (rf=N,   sf=0)  nw_resource_grant_periodic_update() 开始
+                       ├── 更新 ptpLinkValidMap（1-hop 邻居）
+                       ├── 字节需求 → RU 需求 totalDemandDataSfNum
+                       ├── 冲突检测 / 确认预分配 / 新预分配
+                       ├── 发送 FI（放入 TX_MAC 控制队列）
+                       └── 更新 sfAssignMap
+
+t=0~10 ms (rf=N, sf=2/3)  FI 在控制子帧发出
+
+t=0~80 ms                邻居收到 FI，更新 resourceAllocateTable
+
+t=80 ms (rf=N+8, sf=0)   下一周期：检测上一周期预分配是否冲突
+                         无冲突 → busy=1→2 正式占用
+                         有冲突 → 释放，重新预分配
+```
+
+> 注：`done_for_currsf` 每 4 帧（40 ms）跑一次，但动态算法只在 `rf % 8 == 0 && sf == 0` 时真正动作，确保一个完整 80 ms FI 传播周期。
+
+## 4. 单个 RU 的状态转换
+
+```mermaid
+stateDiagram-v2
+    [*] --> Free : 初始化
+    Free --> PreAllocated : 本节点有数据需求且 RU 空闲
+    PreAllocated --> Allocated : 下一周期无邻居冲突（confirm）
+    PreAllocated --> Free : 邻居也预分配/占用该 RU（conflict）
+    Allocated --> Free : 数据发送完成 / 需求下降（release）
+```
+
+- **Free (busy=0)**：无节点占用。
+- **Pre-allocated (busy=1)**：本节点在 FI 中声明意图占用，但尚需等待一个周期确认是否有冲突。
+- **Allocated (busy=2)**：经过一周期 FI 广播后确认无冲突，正式占用。
+
+## 5. 调度主流程图
+
+```mermaid
+flowchart TD
+    A[MAC 产生 TX_NW_DATA_BYTE_DEMAND_REQ] --> B[nw_data_demand_req_hdl]
+    B --> C[累计 tatalDemandDataByteNum]
+    C --> D[换算为 totalDemandDataSfNum RU数]
+    E[每 80ms 周期起点 rf%8==0 sf==0] --> F[nw_resource_grant_periodic_update]
+    F --> G[更新 ptpLinkValidMap]
+    G --> H[update_resourceAllocateTable 清旧标志]
+    H --> I[detect_resource_conflict]
+    I --> J[confirm_preAllocate_resource]
+    J --> K[preAllocate_new_resource]
+    K --> L[send_frameInformation 广播 FI]
+    L --> M[init_frameInformation]
+    M --> N[init_resourceAllocateTable]
+    N --> O[update_tx_rx_sf_schdl 刷新 sfAssignMap]
+    O --> P[MAC/L1C 按 sfAssignMap 收发]
+    Q[RxMac 收到 NW_BANDWIDTH_FI] --> R[RX_NW_BANDWIDTH_FI_RX_IND]
+    R --> S[nw_resource_grant_fi_rx_hdl]
+    S --> T[更新 resourceAllocateTable & frameResourceInfos]
+```
+
+## 6. 分布式握手：Announce / Confirm / Release
+
+当前实现没有独立的握手消息，而是借助 FI 广播完成分布式协商：
+
+| 阶段 | 本地动作 | FI 中标记 | 邻居行为 |
+|------|----------|-----------|----------|
+| **Announce** | 节点 A 需要给 B 发数据，搜索空闲 RU | `busy=1, src=A, dst=B` | 邻居收到 FI 后在 resourceAllocateTable 中标记该 RU 被 A 预占 |
+| **Confirm** | 下一周期发现该 RU 无其他节点占用 | `busy=2, src=A, dst=B` | 邻居更新为 A 正式占用 |
+| **Release** | 数据发完或需求下降 | `busy=0` | 邻居释放该 RU 视图 |
+
+### 6.1 冲突示例
+
+```text
+周期 0:
+  节点 A: 预占 RU5 (busy=1)
+  节点 C: 也预占 RU5 (busy=1)  ← A 听不到 C，但 B 能听到两者
+
+周期 8:
+  节点 A 收到 C 的 FI（经 B 转发？不，FI 只传 1-hop）
+  实际上 A 只能听到 1-hop 邻居；若 A 和 C 不是 1-hop，则无法直接检测
+  这是当前未启用 SUPPORT_PTP_OPTIMIZE 的局限
+```
+
+> 说明：当前 `SUPPORT_PTP_OPTIMIZE` 被注释掉，冲突检测只基于 1-hop FI。要完全避免隐藏终端，需要启用 2-hop 视图传播。
+
+## 7. 多跳示例：A → B → C
+
+假设静态路由已建立：A 到 C 的下一跳是 B，B 到 C 的下一跳是 C。
+
+### 7.1 数据需求产生
+
+1. A 的上层有到 C 的数据包。
+2. 路由表告诉 A：到 C 的下一跳是 B。
+3. TxMAC 向 NW 发送 `TX_NW_DATA_BYTE_DEMAND_REQ`，`dstNodeId = B`（不是 C）。
+4. 同理，B 收到后需要转发给 C，产生 `dstNodeId = C` 的需求。
+
+> 关键：`nw_resource_grant.c` 中 `ptpLinkValidMap` 只包含 1-hop 邻居，因此 `preAllocate_new_resource()` 只给 B 和 C 分配 RU，不会给非直连的 C（从 A 视角）分配。
+
+### 7.2 时序图
+
+```mermaid
+sequenceDiagram
+    participant A
+    participant B
+    participant C
+
+    Note over A,B,C: 周期 0 (rf=N, sf=0)
+    A->>A: nw_resource_grant_periodic_update
+    A->>A: 预占 RU_A→B
+    A->>B: FI (RU_A→B busy=1)
+
+    B->>B: nw_resource_grant_periodic_update
+    B->>B: 预占 RU_B→C
+    B->>A: FI (RU_B→A? 无)
+    B->>C: FI (RU_B→C busy=1)
+
+    C->>C: nw_resource_grant_periodic_update
+    C->>B: FI (RU_C→B? 无)
+
+    Note over A,B,C: 周期 8 (rf=N+8, sf=0)
+    B->>B: 收到 A 的 FI，确认 RU_A→B 无冲突
+    A->>A: busy=1→2 正式占用 RU_A→B
+    C->>C: 收到 B 的 FI，确认 RU_B→C 无冲突
+    B->>B: busy=1→2 正式占用 RU_B→C
+
+    Note over A,B,C: 后续周期
+    A->>B: 在 RU_A→B 上发送数据
+    B->>C: 在 RU_B→C 上转发数据
+```
+
+## 8. 与 MfTDMA 的对比
+
+| 特性 | 当前实现 | 完整 MfTDMA |
+|------|----------|-------------|
+| 信息广播 | FI 消息 | Beacon + FI |
+| 握手 | 无显式握手，靠 FI 广播 | Announce/Confirm/Release |
+| 冲突检测范围 | 1-hop | 2-hop（含邻居的邻居视图） |
+| 资源释放 | 本地根据需求释放 | 显式 Release 广播 |
+| 抖动抑制 | 无 | 迟滞策略 |
+
+## 9. 当前局限与后续改进点
+
+1. **2-hop 视图缺失**：未启用 `SUPPORT_PTP_OPTIMIZE`，仅依赖 1-hop FI，隐藏终端可能导致冲突。
+2. **无显式 Release 消息**：资源释放只靠本地 FI 更新，邻居需等待收到新 FI 才能感知，收敛慢。
+3. **需求抖动**：每个周期都按 `totalDemandDataSfNum` 严格分配/释放，可能导致 RU 频繁抢占。
+4. **FI 与控制消息竞争**：FI 放在控制队列，可能与 join confirm 等消息竞争控制子帧资源。
+5. **mcs 固定为 6**：`nw_resource_grant_update_demand()` 暂未使用链路 CQI，字节→RU 换算偏保守。
+
+## 10. 关键代码路径索引
+
+| 功能 | 文件 | 函数/位置 |
+|------|------|-----------|
+| 字节→RU 换算 | `nw/src/nw_sf_scheduler.c` | `nw_data_demand_req_hdl()` |
+| 每 RU 字节数 | `nw/src/nw_sf_scheduler.c` | `nw_sf_get_byte_num_of_2sfs()` |
+| 动态初始化 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_init()` |
+| 周期调度 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_periodic_update()` |
+| FI 接收 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_fi_rx_hdl()` |
+| FI 发送 | `nw/src/nw_resource_grant.c` | `send_frameInformation()` |
+| RU→sfAssignMap | `nw/src/nw_resource_grant.c` | `update_tx_rx_sf_schdl()` |
+| 冲突检测/确认/预分配 | `nw/src/nw_resource_grant.c` | `detect_resource_conflict()` / `confirm_preAllocate_resource()` / `preAllocate_new_resource()` |
+| FI 空口分发 | `mac/src/rx_mac_task.c` | `get_networkSduType()` |
+| FI 消息处理 | `nw/src/nw_task.c` | `case RX_NW_BANDWIDTH_FI_RX_IND` |
+| 周期触发 | `nw/src/nw_access.c` | `done_for_currsf()` |
