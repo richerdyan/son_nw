@@ -33,6 +33,7 @@ extern "C" {
 #include   "nw_network_timing_util.h"   
 #include   "routing.h"
 #include   "nw_sf_scheduler.h"
+#include   "nw_resource_grant.h"
 #include   "utilities_def.h"
 #include   "cipher.h"
 #include   "cipher_key.h"
@@ -1058,15 +1059,19 @@ do \
             centra_node_init();
             //TODO: report to upper laer.
             //current node create network by itself
-            #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC) 
-            /*! Centra node initalizes static sf scheduler table. */
+            #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC)
+            /*! Centra node initalizes dynamic or static sf scheduler table. */
             if((default_nw_type != NW_D2D) && (default_nw_type != NW_STAR))
             {
-                nw_sf_schdl_table_calc(max_node_cnt);   
+#ifdef DYNAMIC_SF_ALLOC
+                nw_resource_grant_init(max_node_cnt);
+#else
+                nw_sf_schdl_table_calc(max_node_cnt);
 				if(default_nw_type != NW_MESH_D2D)
 				{
                     nw_tx_rx_sf_schdl(0, RF_NUM_IN_REGION, 1);  //first allocation sf
 				}
+#endif
             }
             #endif
             create_network();
@@ -1892,7 +1897,14 @@ do \
         {           
             if(default_nw_type == NW_MESH)
             {
+#ifdef DYNAMIC_SF_ALLOC
+                if((rf % NW_RG_ALLOC_PERIOD_FRAMES) == 0)
+                {
+                    nw_resource_grant_periodic_update();  //dynamic FI-based allocation
+                }
+#else
                 nw_tx_rx_sf_schdl(idx, RF_NUM_IN_REGION, 0);  //update tx sf assignment table
+#endif
             }
             else if((default_nw_type == NW_STAR) && (myNodeId == 1))
             {
@@ -2142,12 +2154,16 @@ do \
             //TODO: report to upper laer.
             //current node create network by itself
             #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC)
-            /*! Centra node initalizes static sf scheduler table. */
-            nw_sf_schdl_table_calc(max_node_cnt);  
+            /*! Centra node initalizes dynamic or static sf scheduler table. */
+#ifdef DYNAMIC_SF_ALLOC
+            nw_resource_grant_init(max_node_cnt);
+#else
+            nw_sf_schdl_table_calc(max_node_cnt);
 			if(default_nw_type != NW_MESH_D2D)
 			{
                 nw_tx_rx_sf_schdl(0, RF_NUM_IN_REGION, 1);  //first allocation sf
 			}
+#endif
             #endif
             create_network();
             //call the API to initialize the central node.   

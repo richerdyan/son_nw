@@ -41,6 +41,8 @@ void nw_dynamic_slot_rx_bitmap(u8 srcNodeId, u32 *bitmapIn, u8 rfNum);
 
 void nw_data_demand_req_hdl(TX_NW_DATA_BYTE_DEMAND_MSG_S * msgbody);  //handle tx sf request
 
+u32 nw_sf_get_byte_num_of_2sfs(u8 mcs);
+
 void nw_get_sf_schdl_infos(u8 sfIdx, u8 rfIdx,sf_schdl_t* sf_schdl);
 #ifndef RAND_M_SF_ALLOC
 void nw_get_sf_schdl_infos_with_interfer(u8 sfIdx, u8 rfIdx, u16 supfIdx, sf_schdl_t* sf_schdl);

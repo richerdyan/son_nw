@@ -9,9 +9,11 @@
  ****************************************************************************************
  */
 #include <assert.h>
+#include <string.h>
 #include "node_infos_base.h"
 #include "nw_resource_grant.h"
 #include "nw_access.h"
+#include "nw_sf_scheduler.h"
 #include "mac_common.h"
 #include "psinterface.h"
 #include "ps_sw_config.h"
@@ -594,23 +596,26 @@ void preAllocate_new_resource()
     for(i = 0; i < MAX_NODE_NUM; i++){
         
         if(linkId != (myNodeId - 1)){   //valid linkId
-            pBandDemandInfos = &pLocalNodeInfo->dataSfDemand[linkId];  //band demand information
-            pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[linkId]; //actual band allocation information
+            /* Mesh: only allocate/release resources toward one-hop neighbors. */
+            if((bandInfosOfLocalNode.ptpLinkValidMap & (1L << linkId)) != 0)
+            {
+                pBandDemandInfos = &pLocalNodeInfo->dataSfDemand[linkId];  //band demand information
+                pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[linkId]; //actual band allocation information
 
-            totalDemandNum =  pBandDemandInfos->totalDemandDataSfNum;
-            grantedNum     =  pBandInfosOfLink->grantedResourceUnitNum;
+                totalDemandNum =  pBandDemandInfos->totalDemandDataSfNum;
+                grantedNum     =  pBandInfosOfLink->grantedResourceUnitNum;
 
-            if(totalDemandNum > grantedNum){                //demand > granted, need request new resource
-                number = totalDemandNum - grantedNum;
-                startPos = 0;
-                search_available_resource(linkId+1, startPos, number);
-            }else if(totalDemandNum < grantedNum){              //demand < granted, need release resource
-                number = grantedNum - totalDemandNum;
-                release_granted_resource(linkId+1, number);
+                if(totalDemandNum > grantedNum){                //demand > granted, need request new resource
+                    number = totalDemandNum - grantedNum;
+                    startPos = 0;
+                    search_available_resource(linkId+1, startPos, number);
+                }else if(totalDemandNum < grantedNum){              //demand < granted, need release resource
+                    number = grantedNum - totalDemandNum;
+                    release_granted_resource(linkId+1, number);
+                }
+
+                update_bandDemand_localNodeBase(linkId+1);
             }
-
-            update_bandDemand_localNodeBase(linkId+1);
-
         }
 
 
@@ -1407,6 +1412,165 @@ void update_tx_rx_sf_schdl()
 
     }
 }
+
+#ifdef DYNAMIC_SF_ALLOC
+
+/**
+  ****************************************************************************************
+  * @brief Refresh valid PTP links from the current 1-hop neighbor map and fix dstNodeId.
+  *        Mesh only allocates resources toward one-hop neighbors (next hops).
+  *
+  * @param[in] void
+  *
+  * @return void
+  ****************************************************************************************
+  */
+void nw_resource_grant_update_link_infos(void)
+{
+    u8  myNodeId = get_own_node_id();
+    u32 oneHopMap = get_neighbour_list()->nListFor1HopMap;
+    u8  i;
+
+    bandInfosOfLocalNode.ptpLinkValidMap = oneHopMap & (~(1L << (myNodeId - 1)));
+
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        bandInfosOfLocalNode.bandInfosOfLink[i].dstNodeId = i + 1;
+    }
+}
+
+/**
+  ****************************************************************************************
+  * @brief Convert MAC byte demand into RU demand for every valid one-hop link.
+  *
+  * @param[in] void
+  *
+  * @return void
+  ****************************************************************************************
+  */
+static void nw_resource_grant_update_demand(void)
+{
+    localNodeInfos_t *pLocalNodeInfo = get_local_node_infos();
+    bandDemandInfos_t *pBandDemandInfos;
+    u8  i;
+    u8  mcs;
+    u32 byteNumOf2Sf;
+    u32 ruCnt;
+
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        if((bandInfosOfLocalNode.ptpLinkValidMap & (1L << i)) == 0)
+        {
+            continue;
+        }
+
+        pBandDemandInfos = &pLocalNodeInfo->dataSfDemand[i];
+        mcs = 6;
+        byteNumOf2Sf = nw_sf_get_byte_num_of_2sfs(mcs);
+        if(byteNumOf2Sf == 0)
+        {
+            byteNumOf2Sf = 1;
+        }
+        ruCnt = (pBandDemandInfos->tatalDemandDataByteNum + byteNumOf2Sf - 1) / byteNumOf2Sf;
+        pBandDemandInfos->totalDemandDataSfNum = (ruCnt > 255) ? 255 : (u8)ruCnt;
+    }
+}
+
+/**
+  ****************************************************************************************
+  * @brief One-shot initialization of the dynamic resource grant engine for Mesh.
+  *        Replaces nw_sf_schdl_table_calc() / nw_tx_rx_sf_schdl() init path.
+  *
+  * @param[in] maxNodeNum   max node number supported in the mesh network.
+  *
+  * @return void
+  ****************************************************************************************
+  */
+void nw_resource_grant_init(u8 maxNodeNum)
+{
+    localNodeInfos_t *pLocalNodeInfo = get_local_node_infos();
+    u8 sf0Num = 2;                               /* SF0/SF1 are beacon subframes */
+    u8 controlSubFrameNum = pLocalNodeInfo->ctrlSfConf + 1;
+    u8 gapNum = pLocalNodeInfo->gapType;
+    u8 myNodeId = get_own_node_id();
+
+    if(gapNum != 1 && gapNum != 2 && gapNum != 3)
+    {
+        gapNum = 1;
+    }
+    /* init_sfType_constant expects number of GP OFDM symbols: 1/2/6. */
+    if(gapNum == 3)
+    {
+        gapNum = 6;
+    }
+
+    init_sfType_constant(gapNum);
+    generate_resourceUnitMapTable(sf0Num, controlSubFrameNum);
+    init_tx_rx_sf_schdl(sf0Num, controlSubFrameNum, maxNodeNum);
+
+    memset(&bandInfosOfLocalNode, 0, sizeof(bandInfosOfLocalNode));
+    memset(&frameResourceInfos, 0, sizeof(frameResourceInfos));
+    memset(&resourceAllocateTable, 0, sizeof(resourceAllocateTable));
+
+    frameResourceInfos.resourceNum = resourceUnitNum;
+    frameResourceInfos.nodeIdOfFI  = myNodeId;
+
+    nw_resource_grant_update_link_infos();
+    nw_resource_grant_update_demand();
+
+    update_tx_rx_sf_schdl();
+}
+
+/**
+  ****************************************************************************************
+  * @brief Handle a received Frame Information message from a neighbor node.
+  *
+  * @param[in] msgBody   pointer to RX_NW_BANDWIDTH_FI_RX_IND_MSG_S.
+  *
+  * @return void
+  ****************************************************************************************
+  */
+void nw_resource_grant_fi_rx_hdl(void *msgBody)
+{
+    RX_NW_BANDWIDTH_FI_RX_IND_MSG_S *pFiMsg;
+
+    if(msgBody == NULL)
+    {
+        return;
+    }
+
+    pFiMsg = (RX_NW_BANDWIDTH_FI_RX_IND_MSG_S *)msgBody;
+    update_resourceAllocateTable(&pFiMsg->frameResourceInfos, 0);
+    update_frameInformation(&pFiMsg->frameResourceInfos, 0);
+}
+
+/**
+  ****************************************************************************************
+  * @brief Periodic update called once per ALLOCATION_FRAME_PERIOD at frame boundary.
+  *        Detects conflicts, confirms pre-allocations, allocates new RUs, sends FI,
+  *        and refreshes the local sfAssignMap.
+  *
+  * @param[in] void
+  *
+  * @return void
+  ****************************************************************************************
+  */
+void nw_resource_grant_periodic_update(void)
+{
+    nw_resource_grant_update_link_infos();
+    nw_resource_grant_update_demand();
+
+    update_resourceAllocateTable(NULL, 1);
+    update_frameInformation(NULL, 1);
+
+    send_frameInformation();
+    init_frameInformation();
+    init_resourceAllocateTable();
+
+    update_tx_rx_sf_schdl();
+}
+
+#endif /* DYNAMIC_SF_ALLOC */
 
 #endif //
 

@@ -435,6 +435,9 @@ static u16 get_networkSduType(u8* payload)
         case NW_BANDWIDTH_USED_UPDATE:
             msgId = RX_NW_BANDWIDTH_USED_UPD_RX_IND;
             break;
+        case NW_BANDWIDTH_FI:
+            msgId = RX_NW_BANDWIDTH_FI_RX_IND;
+            break;
         case NW_HELLO:
             //msgId = RX_NW_HELLO_RX_IND;
             break;

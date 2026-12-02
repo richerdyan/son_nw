@@ -296,7 +296,7 @@ static void nw_calc_byte_num_in_2sf(void)
                byteNumOf2Sfs[0][5],byteNumOf2Sfs[0][6],byteNumOf2Sfs[0][7],byteNumOf2Sfs[0][8]);
 }
 #else
-static void nw_calc_byte_num_in_2sf_base_mcs(void)
+void nw_calc_byte_num_in_2sf_base_mcs(void)
 {
     u32 i;
     localNodeInfos_t* lNodeInfosPtr = get_local_node_infos();
@@ -346,6 +346,32 @@ static void nw_calc_byte_num_in_2sf_base_mcs(void)
                byteNumOfSf1[4],byteNumOfSf1[5],byteNumOfSf1[6],byteNumOfSf1[7]);
 }
 #endif
+
+/**
+ ****************************************************************************************
+ * @brief Get the number of bytes that can be carried in one 2-subframe RU.
+ *        Lazy-initializes the internal byte table on first call.
+ *
+ * @param[in] mcs   MCS index to use.
+ *
+ * @return Byte count for one 2-sf resource unit.
+ ****************************************************************************************
+ */
+u32 nw_sf_get_byte_num_of_2sfs(u8 mcs)
+{
+    if (nw_sf_schdl_init_flag == 0)
+    {
+        nw_calc_byte_num_in_2sf_base_mcs();
+        nw_sf_schdl_init_flag = 1;
+    }
+
+    if (mcs >= 29)
+    {
+        mcs = 28;
+    }
+
+    return byteNumOf2Sfs[0][mcs];
+}
 
 
 
@@ -3827,6 +3853,21 @@ void nw_data_demand_req_hdl(TX_NW_DATA_BYTE_DEMAND_MSG_S * msgbody)
             /*! to record max retx times for prior schedule. */
             demandPtr->has_retx_cnt = (demandPtr->has_retx_cnt > reqPtr->retxNum) ? demandPtr->has_retx_cnt : reqPtr->retxNum;
             plLog(TRC,"data_demand: nodeId:%d,req size:%ld,totDemandByte:%ld \n",nodeId, reqPtr->byteNum, demandPtr->tatalDemandDataByteNum);
+
+#ifdef DYNAMIC_SF_ALLOC
+            {
+                u8 mcs = getMaxMcsSnr(1, nodeId);
+                u32 byteNumOf2Sf = nw_sf_get_byte_num_of_2sfs(mcs);
+                u32 ruCnt;
+                if (byteNumOf2Sf == 0)
+                {
+                    byteNumOf2Sf = 1;
+                }
+                demandPtr->dstNodeId = nodeId;
+                ruCnt = (demandPtr->tatalDemandDataByteNum + byteNumOf2Sf - 1) / byteNumOf2Sf;
+                demandPtr->totalDemandDataSfNum = (ruCnt > 255) ? 255 : (u8)ruCnt;
+            }
+#endif
         }
         
         /*! point to next element of request infos. */

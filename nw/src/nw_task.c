@@ -19,6 +19,7 @@
 #include   "nw_network_timing.h"
 #include    "simu_common.h"
 #include   "nw_sf_scheduler.h"
+#include   "nw_resource_grant.h"
 #include   "nw_father.h"
 #include   "nw_mtc.h"
 #include   "nw_nvm_struc.h"
@@ -233,6 +234,9 @@ void nwTaskEntry(ul32 taskInPara)
                     subframe allocation table based on max_node_cnt what be rxed in beacon. */
                     if((default_nw_type != NW_D2D) && (default_nw_type != NW_STAR) && (get_own_node_id() != 1))
                     {
+#ifdef DYNAMIC_SF_ALLOC
+                        nw_resource_grant_init(max_node_cnt);
+#else
                         nw_sf_schdl_table_calc(max_node_cnt);
 						if(default_nw_type != NW_MESH_D2D)
 						{
@@ -240,6 +244,7 @@ void nwTaskEntry(ul32 taskInPara)
                             u8 idx = rfNo / RF_NUM_IN_REGION;
                             nw_tx_rx_sf_schdl(idx, RF_NUM_IN_REGION, 1);  //do the first tx sf allocation, as subnode.
 						}
+#endif
                     }
                     #endif   
                     break;
@@ -331,6 +336,12 @@ void nwTaskEntry(ul32 taskInPara)
                 case RX_NW_MTC_ROUTE_NEGO_MSG:
                     nw_mtc_rx_route_nego_msg((nwSduIndMsg_t*)msg.msgBody);
                     break;
+
+#ifdef DYNAMIC_SF_ALLOC
+                case RX_NW_BANDWIDTH_FI_RX_IND:
+                    nw_resource_grant_fi_rx_hdl((RX_NW_BANDWIDTH_FI_RX_IND_MSG_S*)msg.msgBody);
+                    break;
+#endif
 
 #ifdef DYN_SF_SCHDL
 				case RX_NW_BANDWIDTH_REQUEST_RX_IND:

@@ -26,6 +26,7 @@
 #include "nw_access.h"
 #include "ps_sw_config.h"
 #include "nw_sf_scheduler.h"
+#include "nw_resource_grant.h"
 #include "intf_param_infos.h"
 #include "intf_dec_handle.h"
 #ifdef DYN_SF_SCHDL
@@ -443,6 +444,8 @@ u8 nw_beacon_receive_hdl(void* sduPtr, u32 length)
 	{
 	    #if defined(DYN_SF_SCHDL)
         nw_scheduler_init();
+        #elif defined(DYNAMIC_SF_ALLOC)
+        nw_resource_grant_init(max_node_cnt);
         #else
 	    nw_sf_schdl_table_calc(max_node_cnt);	
 		if(default_nw_type != NW_MESH_D2D)
@@ -892,6 +895,9 @@ u8 nw_beacon_receive_hdl_new(void* sduPtr, u32 length)
 	    #if defined(DYN_SF_SCHDL)
         nw_scheduler_init();
         plLog(INF, "DYN_SCHDL: nw_scheduler_init \n");
+        #elif defined(DYNAMIC_SF_ALLOC)
+        nw_resource_grant_init(max_node_cnt);
+        plLog(INF, "DYNAMIC_SF_ALLOC: nw_resource_grant_init \n");
         #else
         nw_sf_schdl_table_calc(max_node_cnt);
         #endif

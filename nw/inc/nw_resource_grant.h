@@ -1,20 +1,14 @@
-/**
- ****************************************************************************************
- *
- * @file nw_resource_grant.h
- *
- * @brief  Definitions of function used to grant data resource.
- *
- * Copyright (C) inspur. 2024
- *
- ****************************************************************************************
- */
+/**************************************************************************
+/*                                                                        */
+/*       Copyright (c) Inspur. All rights reserved.                       */
+/*                                                                        */
+/**************************************************************************/
 
 #ifndef _NW_RESOURCE_GRANT_H_
 #define _NW_RESOURCE_GRANT_H_
 
 /*
- * include header file
+ * INCLUDE FILES
  ****************************************************************************************
  */
 
@@ -29,6 +23,7 @@ extern "C" {
 
 #define MAX_RESOURCE_UNIT_NUM      (32)
 #define MAX_REQMSGELEM_NUM         (6)
+#define NW_RG_ALLOC_PERIOD_FRAMES  (8)    /* resource allocation period in radio frames */
 
 //structure of Frame inforamtion
 typedef struct
@@ -150,7 +145,7 @@ void release_granted_resource(u8 dstNodeId,u8 number);
 //update band demand information in local node base structure
 void update_bandDemand_localNodeBase(u8 dstNodeId);
 
-//send frame information,include£¨1£©make frame information message £¨2£©send FI to MAC layer
+//send frame information,include:(1)make frame information message (2)send FI to MAC layer
 BOOL send_frameInformation();
 
 //initialize resource allocation table
@@ -180,11 +175,16 @@ void init_tx_rx_sf_schdl(u8 sf0Num, u8 controlSubFrameNum,u8 maxNodeNum);
 //update subframe schedule in data region based on updated resourceAllocateTable
 void update_tx_rx_sf_schdl();
 
+/* Integration wrappers for Mesh dynamic scheduling (DYNAMIC_SF_ALLOC). */
+void nw_resource_grant_init(u8 maxNodeNum);
+void nw_resource_grant_fi_rx_hdl(void *msgBody);
+void nw_resource_grant_periodic_update(void);
+void nw_resource_grant_update_link_infos(void);
+
 #endif
 
 #ifdef __cplusplus
 }
 #endif 
 
-#endif
-
+#endif /* _NW_RESOURCE_GRANT_H_ */
