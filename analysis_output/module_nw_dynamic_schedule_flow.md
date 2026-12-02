@@ -277,7 +277,104 @@ sequenceDiagram
 | 搜索起点 | 按节点 ID 随机打散 | 通常随机或 hash |
 | 抖动抑制 | 无 | 迟滞策略 |
 
-## 9. 当前局限与后续改进点
+## 9. FI 周期与节点数、控制子帧数的关系
+
+FI 周期不是独立可调的参数，它受**节点数**、**每帧控制子帧数**和**FI 消息大小**共同约束。
+
+### 9.1 控制子帧是 FI 的物理载体
+
+默认帧结构：
+
+```text
+rf = N (10 ms)
+| SF0 | SF1 | SF2 | SF3 | SF4~SF9 |
+| beacon | ctrl | ctrl | data (RU) |
+```
+
+- `sf0Num = 2`：SF0/SF1 用于 beacon
+- `controlSubFrameNum = 2`：SF2/SF3 用于控制消息
+- 每帧只有 **2 个控制子帧**，每个 1 ms
+
+FI 消息通过 `send_frameInformation()` 放入 MAC 控制队列，最终在控制子帧发出。
+
+### 9.2 理论最小 FI 周期
+
+每个节点必须在一个 FI 周期内广播一次自己的 FI，否则邻居无法及时更新资源视图。
+
+假设：
+- N 个节点
+- 每帧 C 个控制子帧（默认 C=2）
+- FI 周期为 T ms
+
+一个 FI 周期内的控制子帧总数为：
+
+```text
+控制子帧总数 = (T / 10) × C
+```
+
+要让每个节点至少发一次 FI，粗略需要：
+
+```text
+(T / 10) × C ≥ N   →   T ≥ N × 10 / C
+```
+
+代入默认值 C=2：
+
+| 节点数 N | 理论最小 FI 周期 |
+|---------|----------------|
+| 4 | 20 ms |
+| 8 | 40 ms |
+| 16 | 80 ms |
+| 32 | 160 ms |
+
+> 例子：8 个节点时，FI 周期降到 20 ms 不够用，因为 20 ms 只有 4 个控制子帧，少于 8 个节点各发一次 FI 的需求。
+
+### 9.3 实际控制子帧分配
+
+`init_tx_rx_sf_schdl()`（`nw/src/nw_resource_grant.c:1195`）中，控制子帧按节点号轮询预分配：
+
+```c
+curNodeId = (controlFrameIdx + nodeNumAdj/2) % nodeNumAdj + 1;
+```
+
+每个节点在每帧中有一个"偏好"的控制子帧。但 FI 作为广播消息，并不严格绑定到节点专属控制子帧，而是通过 MAC 控制队列竞争任何可用的控制子帧。因此实际控制能力比纯轮询更灵活，但上限仍由每帧控制子帧总数决定。
+
+### 9.4 FI 消息大小进一步压缩空间
+
+加入 2-hop bitmap 后，FI 消息增大：
+
+```text
+原始 FI 大小 ≈ 4 + 32 × 4 = 132 字节
+加入 twoHopBitmap[32] 后 ≈ 132 + 128 = 260 字节
+```
+
+8 个节点、20 ms 周期时，控制信道负载：
+
+```text
+FI 总负载 = 8 × 260 = 2080 字节 / 20 ms = 104 字节/ms
+```
+
+20 ms 内只有 4 个控制子帧。即使每个控制子帧能承载 200~300 字节，也刚刚够发 FI，但还要考虑 join confirm、ARQ 反馈等其他控制消息以及头部开销。
+
+### 9.5 缩短 FI 周期的其他限制
+
+| 因素 | 影响 |
+|------|------|
+| 控制信道容量 | N 越大、周期越短，单位时间内 FI 消息越多，越容易拥塞 |
+| 邻居处理开销 | 每周期要接收 N 个 FI 并更新 `resourceAllocateTable`，周期越短 CPU 负担越重 |
+| 2-hop 视图收敛 | 周期短有利于快速发现冲突，但需要收到 N 个 FI 才能形成完整视图 |
+| confirm 延迟 | FI 周期必须 ≥ 一个完整的"发送-接收-再发送"周期，否则无法 confirm |
+
+### 9.6 如果一定要降到 20 ms，需要同时调整什么
+
+对于 8 节点、20 ms FI 周期，必须：
+
+1. **增加控制子帧数量**：把 `controlSubFrameNum` 从 2 增加到 4 或 6，代价是数据区 RU 减少、吞吐量下降。
+2. **减小 FI 消息大小**：压缩 2-hop bitmap，比如只携带关键 RU 的 bitmap。
+3. **限制 FI 发送节点**：只有活跃节点（有数据需求的节点）才发 FI，减少控制信道负载。
+4. **提高控制信道 MCS**：用更高阶 MCS 在 1 ms 控制子帧内传更多字节，但可能影响空口兼容性。
+
+## 10. 当前局限与后续改进点
 
 1. **无显式 Release 消息**：资源释放只靠本地 FI 更新，邻居需等待收到新 FI 才能感知，收敛慢。
 2. **需求抖动**：每个周期都按 `totalDemandDataSfNum` 严格分配/释放，可能导致 RU 频繁抢占；建议仅在 `demand > granted + 1` 时才新增 RU。
@@ -285,7 +382,7 @@ sequenceDiagram
 4. **mcs 固定为 6**：`nw_resource_grant_update_demand()` 暂未使用链路 CQI，字节→RU 换算偏保守。
 5. **2-hop bitmap 大小**：每个 FI 增加 128 字节（32 RU × 4 字节），控制子帧负载变大，高节点密度时需评估控制信道容量。
 
-## 10. 关键代码路径索引
+## 11. 关键代码路径索引
 
 | 功能 | 文件 | 函数/位置 |
 |------|------|-----------|
@@ -294,6 +391,7 @@ sequenceDiagram
 | 字节→RU 换算 | `nw/src/nw_sf_scheduler.c` | `nw_data_demand_req_hdl()` |
 | 每 RU 字节数 | `nw/src/nw_sf_scheduler.c` | `nw_sf_get_byte_num_of_2sfs()` |
 | 动态初始化 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_init()` |
+| 控制/beacon/数据子帧初始化 | `nw/src/nw_resource_grant.c` | `init_tx_rx_sf_schdl()` |
 | 周期调度 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_periodic_update()` |
 | FI 接收 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_fi_rx_hdl()` |
 | FI 发送 | `nw/src/nw_resource_grant.c` | `send_frameInformation()` |
