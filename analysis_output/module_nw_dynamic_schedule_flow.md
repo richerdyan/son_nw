@@ -52,6 +52,52 @@ resourceUnitMapTable.resourceUnitPos[ruIdx] = {
 - （注2）nodeId;///< when rx, nodeId is rxed; when tx, nodeId is destination node Id. 0x3f is broadcast Id.
    
 
+## 2.1 数据需求上报：`TX_NW_DATA_BYTE_DEMAND_REQ`
+
+### 2.1.1 消息结构
+
+`TX_NW_DATA_BYTE_DEMAND_REQ` 携带每个目的邻居的字节需求：
+
+```c
+typedef struct
+{
+    u8    dstNodeId;   // 目的邻居节点
+    u8    type;        // 0: 增量；1: 总量（覆盖之前请求）
+    u16   retxNum;     // 重传次数
+    u32   byteNum;     // 字节数
+}byte_request_t;
+```
+
+`type` **不是用来判别调度周期**的，它只决定 NW 如何累加 `tatalDemandDataByteNum`：
+
+| type | 含义 | NW 处理 |
+|------|------|---------|
+| 0 | 增量上报 | `tatalDemandDataByteNum += byteNum` |
+| 1 | 总量上报 | `tatalDemandDataByteNum = byteNum` |
+
+当前 `reportMacTput()` 中固定使用 `type = 0`（增量）。
+
+### 2.1.2 上报触发时机
+
+TxMAC 在 `reportMacTput()`（`mac/src/tx_mac_task.c:2067`）中构造并发送该消息。触发位置有两处：
+
+| 模式 | 触发消息 | 是否发送 `TX_NW_DATA_BYTE_DEMAND_REQ` | 说明 |
+|------|---------|--------------------------------------|------|
+| 非 `DYN_SF_SCHDL` | `L1C_TXMAC_TTI_IND`（每 TTI） | 是 | 每个 TTI 都调用 `reportMacTput()`，按字节周期上报 |
+| `DYN_SF_SCHDL` | `L1C_TXMAC_TTI_IND` / `L1C_TX_SF_TX_IND` | 否 | `reportMacTput()` 被 `#ifndef DYN_SF_SCHDL` 屏蔽 |
+
+由于 `REPORT_TPUT_DIFF = 2`、`MAX_TPUT_NUM = 4`，`reportMacTput()` 实际读取的是 **2 个槽位之前** 的统计值，因此存在约 20 ms 的上报延迟。
+
+### 2.1.3 三种调度模式对比
+
+| 模式 | 使用的资源请求消息 | 触发周期 | 资源分配方式 |
+|------|-------------------|---------|-------------|
+| 非 `DYN_SF_SCHDL` | `TX_NW_DATA_BYTE_DEMAND_REQ` | 每个 TTI（1 ms） | NW 按需求周期性分配 |
+| `DYN_SF_SCHDL` | `TX_NW_SF_REQ` | master 在 rf=13/29，即 **160 ms** | master 集中式分配 |
+| `DYNAMIC_SF_ALLOC`（当前 mesh） | `TX_NW_DATA_BYTE_DEMAND_REQ` | 每个 TTI（1 ms）上报 | NW 每 **80 ms** FI 周期统一分配 |
+
+> 关键结论：在当前 mesh 动态调度（`DYNAMIC_SF_ALLOC`）下，**需求上报是 1 ms 级，但资源分配是 80 ms 级**。
+
 ## 3. 调度 Timeline（一个 80 ms 周期）
 
 ```text
@@ -243,6 +289,8 @@ sequenceDiagram
 
 | 功能 | 文件 | 函数/位置 |
 |------|------|-----------|
+| 字节需求上报 | `mac/src/tx_mac_task.c` | `reportMacTput()` |
+| 吞吐量统计更新 | `mac/src/tx_mac_task.c` | `updateMacTput()` / `updateMacReTput()` / `updateMacTputArqRpt()` |
 | 字节→RU 换算 | `nw/src/nw_sf_scheduler.c` | `nw_data_demand_req_hdl()` |
 | 每 RU 字节数 | `nw/src/nw_sf_scheduler.c` | `nw_sf_get_byte_num_of_2sfs()` |
 | 动态初始化 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_init()` |
