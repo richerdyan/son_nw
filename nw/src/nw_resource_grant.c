@@ -45,6 +45,12 @@ extern "C" {
 #define DEMAND_JITTER_HYSTERESIS           (1)
 #define DEMAND_JITTER_MAX_STEP             (1)
 
+/* backlog-aware acceleration: when demand exceeds current allocation by
+ * more than this threshold, bypass normal hysteresis and increase faster
+ * to clear accumulated data in MAC buffer. */
+#define DEMAND_JITTER_BACKLOG_THRESH       (2)
+#define DEMAND_JITTER_BACKLOG_MAX_STEP     (2)
+
 static void release_resource_with_jitter(u8 dstNodeId, u8 number);
 
 
@@ -622,8 +628,18 @@ void preAllocate_new_resource()
 
                 demandDiff = (s16)totalDemandNum - (s16)allocatedTotal;
 
-                if(demandDiff > DEMAND_JITTER_HYSTERESIS){
-                    //demand is larger than current allocation, request new resource
+                if(demandDiff > DEMAND_JITTER_BACKLOG_THRESH){
+                    //backlog mode: demand significantly exceeds current allocation,
+                    //increase faster to clear accumulated data in MAC buffer
+                    number = (u8)demandDiff;
+                    if(number > DEMAND_JITTER_BACKLOG_MAX_STEP){
+                        number = DEMAND_JITTER_BACKLOG_MAX_STEP;
+                    }
+                    startPos = 0;
+                    search_available_resource(linkId+1, startPos, number);
+                }else if(demandDiff > DEMAND_JITTER_HYSTERESIS){
+                    //normal hysteresis mode: demand slightly exceeds current allocation,
+                    //increase slowly to keep allocation stable
                     number = (u8)(demandDiff - DEMAND_JITTER_HYSTERESIS);
                     if(number > DEMAND_JITTER_MAX_STEP){
                         number = DEMAND_JITTER_MAX_STEP;
