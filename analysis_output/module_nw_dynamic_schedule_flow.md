@@ -1,4 +1,4 @@
-# Mesh 动态时隙调度流程分析（基于 nw_resource_grant.c）
+# Mesh 动态时隙调度流程（nw_resource_grant.c）
 
 ## 1. 帧结构基础
 
@@ -47,9 +47,13 @@ resourceUnitMapTable.resourceUnitPos[ruIdx] = {
 - 同一 RU 在 32 帧内重复 4 次（`32 / 8 = 4`），保证周期性资源。
 - `busy=2` 且 `srcNodeId==myNodeId` → `SF_TX_DATA`, `nodeId=dstNodeId`
 - `busy=2` 且 `srcNodeId!=myNodeId` → `SF_RX_DATA`, `nodeId=srcNodeId`
+- `busy=1` 且 `srcNodeId==myNodeId` → `SF_NO_ACTION`（本节点预占但尚未 confirm，不实际发送）
+- `busy=1` 且 `srcNodeId!=myNodeId` → `SF_RX_DATA`, `nodeId=srcNodeId`（监听邻居是否发送）
 - `busy=0` → `SF_NO_ACTION`
 - （注1）u8  action;///< 0: no action; 1: rx data; 2: tx data; 3: search beacon(detect pss) 4: tx beacon with pss(sf0); 5: otx - （注2）beacon(sf1); 6: rx beacon; 7: tx ctrl data;
 - （注2）nodeId;///< when rx, nodeId is rxed; when tx, nodeId is destination node Id. 0x3f is broadcast Id.
+
+> 控制子帧数量：`controlSubFrameNum = ctrlSfConf + 1`。默认 `ctrlSfConf = 1`，所以控制子帧为 SF2/SF3 共 2 个。控制子帧在 `sfAssignMap` 中用 `action=SF_TX_DATA` 且 `nodeId=0xff` 表示本节点发送控制消息，其他节点对应位置为 `SF_RX_DATA`。
    
 
 ## 2.1 数据需求上报：`TX_NW_DATA_BYTE_DEMAND_REQ`
@@ -98,28 +102,89 @@ TxMAC 在 `reportMacTput()`（`mac/src/tx_mac_task.c:2067`）中构造并发送�
 
 > 关键结论：在当前 mesh 动态调度（`DYNAMIC_SF_ALLOC`）下，**需求上报是 1 ms 级，但资源分配是 80 ms 级**。
 
+## 2.2 初始化流程
+
+`nw_resource_grant_init()`（`nw/src/nw_resource_grant.c:1618`）在 mesh 网络启动时一次性初始化动态调度引擎：
+
+```c
+void nw_resource_grant_init(u8 maxNodeNum)
+{
+    init_sfType_constant(gapNum);                    // 根据 GP 长度初始化 PHY SF 类型常量
+    generate_resourceUnitMapTable(sf0Num, controlSubFrameNum);  // 建立 RU 到 (rf,sf) 映射
+    init_tx_rx_sf_schdl(sf0Num, controlSubFrameNum, maxNodeNum); // 初始化 beacon/ctrl/data 子帧分配
+
+    memset(&bandInfosOfLocalNode, 0, ...);           // 清空链路分配信息
+    memset(&frameResourceInfos, 0, ...);             // 清空本地 FI
+    memset(&resourceAllocateTable, 0, ...);          // 清空资源分配表
+
+    frameResourceInfos.resourceNum = resourceUnitNum;
+    frameResourceInfos.nodeIdOfFI  = myNodeId;
+
+    nw_resource_grant_update_link_infos();           // 从 1-hop 邻居表初始化 ptpLinkValidMap
+    nw_resource_grant_update_demand();               // 把当前字节需求换算为 RU 需求
+
+    update_tx_rx_sf_schdl();                         // 刷新 sfAssignMap
+}
+```
+
+- `sf0Num = 2`：固定为 2 个 beacon 子帧（SF0/SF1）
+- `controlSubFrameNum = ctrlSfConf + 1`：控制子帧数
+- `gapNum`：保护间隔长度，1/2/3 分别映射到 1/2/6 个 OFDM 符号
+- `nw_resource_grant_update_demand()` 中当前固定使用 `mcs = 6` 计算 `byteNumOf2Sf`
+
 ## 3. 调度 Timeline（一个 80 ms 周期）
 
+`nw_resource_grant_periodic_update()`（`nw/src/nw_resource_grant.c:1687`）在每个 80 ms 周期起点被调用，内部顺序如下：
+
+```c
+void nw_resource_grant_periodic_update(void)
+{
+    nw_resource_grant_update_link_infos();   // 1. 从 1-hop 邻居表更新 ptpLinkValidMap
+    nw_resource_grant_update_demand();       // 2. 字节需求 → RU 需求 totalDemandDataSfNum
+
+    update_resourceAllocateTable(NULL, 1);   // 3. 清理上一周期未更新的 1-hop/2-hop 视图
+    update_frameInformation(NULL, 1);        // 4. detect冲突 / confirm预分配 / 新预分配
+
+    send_frameInformation();                 // 5. 广播 FI（放入 TX_MAC 控制队列）
+    init_frameInformation();                 // 6. 根据本地 granted/waiting RU 重建 FI
+    init_resourceAllocateTable();            // 7. 根据本地 granted/waiting RU 重建 resourceAllocateTable
+
+    update_tx_rx_sf_schdl();                 // 8. 刷新 sfAssignMap
+}
+```
+
+### 3.1 一个完整周期
+
 ```text
-t=0 ms (rf=N,   sf=0)  nw_resource_grant_periodic_update() 开始
+t=0 ms (rf=N, sf=0)    nw_resource_grant_periodic_update() 开始
                        ├── 更新 ptpLinkValidMap（1-hop 邻居）
                        ├── 字节需求 → RU 需求 totalDemandDataSfNum
-                       ├── 冲突检测 / 确认预分配 / 新预分配
-                       ├── 发送 FI（放入 TX_MAC 控制队列）
-                       └── 更新 sfAssignMap
+                       ├── update_resourceAllocateTable_befSendFI(): 清旧 1-hop/2-hop 视图
+                       ├── detect_resource_conflict(): 检测已分配 RU 是否被邻居覆盖
+                       ├── confirm_preAllocate_resource(): 上一周期预分配无冲突则 busy=1→2
+                       ├── preAllocate_new_resource(): 按需求搜索新的空闲 RU
+                       ├── send_frameInformation(): 广播 FI
+                       ├── init_frameInformation(): 用 granted/waiting RU 重建本地 FI
+                       ├── init_resourceAllocateTable(): 用 granted/waiting RU 重建本地视图
+                       └── update_tx_rx_sf_schdl(): 刷新 sfAssignMap
 
 t=0~10 ms (rf=N, sf=2/3)  FI 在控制子帧发出
 
-t=0~80 ms                邻居收到 FI，更新 resourceAllocateTable
+t=0~80 ms                邻居收到 FI，更新 resourceAllocateTable & frameResourceInfos
 
 t=80 ms (rf=N+8, sf=0)   下一周期：检测上一周期预分配是否冲突
                          无冲突 → busy=1→2 正式占用
                          有冲突 → 释放，重新预分配
 ```
 
-> 注：`done_for_currsf` 每 4 帧（40 ms）跑一次，但动态算法只在 `rf % 8 == 0 && sf == 0` 时真正动作，确保一个完整 80 ms FI 传播周期。
+### 3.2 `init_frameInformation()` 和 `init_resourceAllocateTable()` 的作用
 
-## 3.1 随机 RU 搜索起点
+`send_frameInformation()` 把当前 FI 发出后，本地 FI 结构 `frameResourceInfos` 和控制表 `resourceAllocateTable` 需要重置为只反映本节点当前实际占用（granted + waiting）的状态，而不是上一周期广播出去的临时状态。这样下一周期重新从"本节点视角"开始：
+
+- **`init_frameInformation()`**：遍历本节点所有链路的 `resourceOfUsedMap`（granted）和 `resourceOfWaitUsedMap`（waiting），把对应 RU 在 `frameResourceInfos` 中标记为 `busy=2` 或 `busy=1`。
+- **`init_resourceAllocateTable()`**：同样遍历本节点的 granted/waiting RU，在 `resourceAllocateTable` 中标记 `busy=2/1`、`nodeId=myNodeId`、`newFlag=1`。
+
+## 3.3 随机 RU 搜索起点
 
 为避免多个节点同时从 RU 0 开始扫描、导致前半段 RU 过度拥挤，搜索起点按源/目的节点 ID 打散：
 
@@ -379,8 +444,11 @@ FI 总负载 = 8 × 260 = 2080 字节 / 20 ms = 104 字节/ms
 1. **无显式 Release 消息**：资源释放只靠本地 FI 更新，邻居需等待收到新 FI 才能感知，收敛慢。
 2. **需求抖动**：详见 10.1 节。
 3. **FI 与控制消息竞争**：详见 10.2 节。
-4. **mcs 固定为 6**：`nw_resource_grant_update_demand()` 暂未使用链路 CQI，字节→RU 换算偏保守。
+4. **MCS 固定为 6**：`nw_resource_grant_update_demand()`（`nw/src/nw_resource_grant.c:1580`）中固定使用 `mcs = 6` 计算 `byteNumOf2Sf`，没有根据链路 CQI 选择 MCS，字节→RU 换算偏保守。强链路本可以用更高 MCS 减少 RU 需求。
 5. **2-hop bitmap 大小**：每个 FI 增加 128 字节（32 RU × 4 字节），控制子帧负载变大，高节点密度时需评估控制信道容量。
+6. **预分配 RU 不能立即发送**：`busy=1` 的 RU 在 `sfAssignMap` 中映射为 `SF_NO_ACTION`（srcNodeId==myNodeId 时），必须经过一周期 confirm 成 `busy=2` 后才能发送。这导致新数据到达后平均需要等待约 40~80 ms 才能实际发送。
+7. **1-hop 邻居变化未显式处理**：`nw_resource_grant_update_link_infos()` 直接从 1-hop 邻居表更新 `ptpLinkValidMap`，如果邻居突然掉线，已分配给该邻居的 RU 要等到 `detect_resource_conflict()` 或需求下降时才会释放，期间造成资源浪费。
+8. **未区分业务优先级**：所有 PTP 链路使用相同的迟滞参数，高优先级业务（如控制信令）和低优先级业务（如背景下载）没有差异化调度策略。
 
 ### 10.1 需求抖动（demand jitter）
 
@@ -582,12 +650,17 @@ rf=N, sf=2/3 控制子帧
 | 每 RU 字节数 | `nw/src/nw_sf_scheduler.c` | `nw_sf_get_byte_num_of_2sfs()` |
 | 动态初始化 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_init()` |
 | 控制/beacon/数据子帧初始化 | `nw/src/nw_resource_grant.c` | `init_tx_rx_sf_schdl()` |
+| RU 到 (rf,sf) 映射 | `nw/src/nw_resource_grant.c` | `generate_resourceUnitMapTable()` |
+| 1-hop 链路视图更新 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_update_link_infos()` |
+| 字节需求→RU 需求 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_update_demand()` |
 | 周期调度 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_periodic_update()` |
 | FI 接收 | `nw/src/nw_resource_grant.c` | `nw_resource_grant_fi_rx_hdl()` |
 | FI 发送 | `nw/src/nw_resource_grant.c` | `send_frameInformation()` |
+| FI 发送后重置本地 FI | `nw/src/nw_resource_grant.c` | `init_frameInformation()` |
+| FI 发送后重置本地视图 | `nw/src/nw_resource_grant.c` | `init_resourceAllocateTable()` |
 | RU→sfAssignMap | `nw/src/nw_resource_grant.c` | `update_tx_rx_sf_schdl()` |
 | 冲突检测/确认/预分配 | `nw/src/nw_resource_grant.c` | `detect_resource_conflict()` / `confirm_preAllocate_resource()` / `preAllocate_new_resource()` |
-| 需求抖动抑制（迟滞/增量/优先释放 waiting） | `nw/src/nw_resource_grant.c` | `preAllocate_new_resource()` / `release_resource_with_jitter()` |
+| 需求抖动抑制（迟滞/增量/积压/优先释放 waiting） | `nw/src/nw_resource_grant.c` | `preAllocate_new_resource()` / `release_resource_with_jitter()` |
 | 空闲 RU 搜索（含随机起点 + 2-hop 判据） | `nw/src/nw_resource_grant.c` | `search_available_resource()` |
 | 2-hop bitmap 发送填充 | `nw/src/nw_resource_grant.c` | `send_frameInformation()` |
 | 2-hop bitmap 接收解析 | `nw/src/nw_resource_grant.c` | `update_resourceAllocateTable_rcvFI()` |
