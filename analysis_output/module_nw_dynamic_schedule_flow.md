@@ -439,15 +439,20 @@ FI 总负载 = 8 × 260 = 2080 字节 / 20 ms = 104 字节/ms
 6. **按优先级区分策略**
    高优先级业务使用更激进的分配策略（快速增加、慢速释放），低优先级业务使用更保守策略。
 
+7. **双阈值/积压感知策略**
+   设置两级门限：小幅波动使用迟滞保持稳定，大幅偏离（说明有严重积压）时快速增加 RU 清空 buffer。这是当前代码采用的策略。
+
 #### 10.1.4 已实现的代码策略
 
-当前代码已在 `nw/src/nw_resource_grant.c` 中实现**迟滞 + 增量调整 + 优先释放 waiting RU** 的组合策略。
+当前代码已在 `nw/src/nw_resource_grant.c` 中实现**迟滞 + 增量调整 + 积压加速 + 优先释放 waiting RU** 的组合策略。
 
 **新增宏定义**（`nw/src/nw_resource_grant.c`）：
 
 ```c
-#define DEMAND_JITTER_HYSTERESIS           (1)
-#define DEMAND_JITTER_MAX_STEP             (1)
+#define DEMAND_JITTER_HYSTERESIS           (1)   // 正常迟滞门限
+#define DEMAND_JITTER_MAX_STEP             (1)   // 正常模式下每周期最大调整 1 个 RU
+#define DEMAND_JITTER_BACKLOG_THRESH       (2)   // 积压判定门限：需求超过分配 2 个 RU
+#define DEMAND_JITTER_BACKLOG_MAX_STEP     (2)   // 积压模式下每周期最大调整 2 个 RU
 ```
 
 **核心逻辑在 `preAllocate_new_resource()`**：
@@ -457,11 +462,18 @@ waitingNum     = pBandInfosOfLink->waitingForGrantResourceUnitNum;
 allocatedTotal = grantedNum + waitingNum;
 demandDiff     = (s16)totalDemandNum - (s16)allocatedTotal;
 
-if(demandDiff > DEMAND_JITTER_HYSTERESIS){
+if(demandDiff > DEMAND_JITTER_BACKLOG_THRESH){
+    // 积压模式：需求远超当前分配，快速增加 RU 清积压
+    number = (u8)demandDiff;
+    if(number > DEMAND_JITTER_BACKLOG_MAX_STEP) number = DEMAND_JITTER_BACKLOG_MAX_STEP;
+    search_available_resource(linkId+1, 0, number);
+}else if(demandDiff > DEMAND_JITTER_HYSTERESIS){
+    // 正常迟滞模式：需求略超当前分配，缓慢增加 RU 保稳定
     number = (u8)(demandDiff - DEMAND_JITTER_HYSTERESIS);
     if(number > DEMAND_JITTER_MAX_STEP) number = DEMAND_JITTER_MAX_STEP;
     search_available_resource(linkId+1, 0, number);
 }else if(demandDiff < -DEMAND_JITTER_HYSTERESIS){
+    // 释放模式
     number = (u8)(-demandDiff - DEMAND_JITTER_HYSTERESIS);
     if(number > DEMAND_JITTER_MAX_STEP) number = DEMAND_JITTER_MAX_STEP;
     release_resource_with_jitter(linkId+1, number);
@@ -473,20 +485,31 @@ if(demandDiff > DEMAND_JITTER_HYSTERESIS){
 
 释放 RU 时，先取消还在等待确认（pre-allocated）的 RU，避免把已经 confirm 的资源立即释放；如果 waiting RU 不够，再释放 granted RU。
 
-**效果举例**：
+**效果举例（考虑累计字节/积压）**：
 
-| 周期 | 字节需求 | 需求 RU | allocated | 动作 |
-|------|---------|--------|-----------|------|
-| 0 | 1500 | 3 | 0 | 差值 3 > 1，新增 1 → allocated=1 |
-| 1 | 1200 | 2 | 1 | 差值 1，在 [-1,1] 内，保持 |
-| 2 | 1800 | 3 | 1 | 差值 2 > 1，新增 1 → allocated=2 |
-| 3 | 1000 | 2 | 2 | 差值 0，保持 |
-| 4 | 600 | 1 | 2 | 差值 -1，保持 |
-| 5 | 0 | 0 | 2 | 差值 -2 < -1，释放 1 → allocated=1 |
+假设每个 RU 承载 600 字节，`tatalDemandDataByteNum` 是累计待发送字节数：
 
-这样需求在 2~3 RU 之间小幅波动时，分配数保持稳定，避免了频繁抢占/释放。
+| 周期 | 新到字节 | 累计待发送字节 | 需求 RU | allocated | 模式 | 动作 |
+|------|---------|---------------|--------|-----------|------|------|
+| 0 | 1500 | 1500 | 3 | 0 | 积压 | 差值 3 > 2，新增 2 → allocated=2 |
+| 1 | 300 | 900+300=1200 | 2 | 2 | 迟滞 | 差值 0，保持 |
+| 2 | 1800 | 600+1800=2400 | 4 | 2 | 积压 | 差值 2，新增 2 → allocated=4 |
+| 3 | 200 | 0+200=200 | 1 | 4 | 释放 | 差值 -3 < -1，释放 1 → allocated=3 |
+| 4 | 100 | 0 | 0 | 3 | 释放 | 差值 -3 < -1，释放 1 → allocated=2 |
+| 5 | 0 | 0 | 0 | 2 | 释放 | 差值 -2 < -1，释放 1 → allocated=1 |
 
-> 注：`DEMAND_JITTER_HYSTERESIS` 和 `DEMAND_JITTER_MAX_STEP` 可根据业务特征调整。例如视频业务可把 `MAX_STEP` 调大以快速响应码率变化，而物联网小数据业务可保持 step=1。
+> 说明：周期 0 需求 3 RU 而 allocated=0，差值 3 超过 `BACKLOG_THRESH=2`，直接进入积压模式新增 2 个 RU，而不是只新增 1 个，从而更快清空 MAC buffer。周期 1 虽然新到字节只有 300，但由于上一周期还有 900 字节没发完，累计需求仍为 2 RU，allocated=2 刚好匹配，保持稳定。
+
+**三个工作模式总结**：
+
+| 需求差 `demandDiff` | 模式 | 行为 |
+|-------------------|------|------|
+| `diff > BACKLOG_THRESH` | 积压加速 | 快速增加 RU，最多 `BACKLOG_MAX_STEP` |
+| `HYSTERESIS < diff ≤ BACKLOG_THRESH` | 正常迟滞 | 缓慢增加 RU，最多 `MAX_STEP` |
+| `-HYSTERESIS ≤ diff ≤ HYSTERESIS` | 稳定保持 | 不调整，避免抖动 |
+| `diff < -HYSTERESIS` | 释放 | 缓慢释放 RU，最多 `MAX_STEP` |
+
+> 注：`DEMAND_JITTER_HYSTERESIS`、`DEMAND_JITTER_MAX_STEP`、`DEMAND_JITTER_BACKLOG_THRESH`、`DEMAND_JITTER_BACKLOG_MAX_STEP` 可根据业务特征调整。例如视频业务可把 `BACKLOG_MAX_STEP` 调大以快速响应码率突增，而物联网小数据业务可保持所有 step=1。
 
 ### 10.2 FI 与控制消息竞争
 
