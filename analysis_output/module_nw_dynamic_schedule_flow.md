@@ -377,10 +377,128 @@ FI 总负载 = 8 × 260 = 2080 字节 / 20 ms = 104 字节/ms
 ## 10. 当前局限与后续改进点
 
 1. **无显式 Release 消息**：资源释放只靠本地 FI 更新，邻居需等待收到新 FI 才能感知，收敛慢。
-2. **需求抖动**：每个周期都按 `totalDemandDataSfNum` 严格分配/释放，可能导致 RU 频繁抢占；建议仅在 `demand > granted + 1` 时才新增 RU。
-3. **FI 与控制消息竞争**：FI 放在控制队列，可能与 join confirm 等消息竞争控制子帧资源。
+2. **需求抖动**：详见 10.1 节。
+3. **FI 与控制消息竞争**：详见 10.2 节。
 4. **mcs 固定为 6**：`nw_resource_grant_update_demand()` 暂未使用链路 CQI，字节→RU 换算偏保守。
 5. **2-hop bitmap 大小**：每个 FI 增加 128 字节（32 RU × 4 字节），控制子帧负载变大，高节点密度时需评估控制信道容量。
+
+### 10.1 需求抖动（demand jitter）
+
+#### 10.1.1 什么是需求抖动
+
+`totalDemandDataSfNum` 由 `tatalDemandDataByteNum / byteNumOf2Sf` 向上取整得到。业务流量的微小波动会导致需求在每个 80 ms 周期之间跳变：
+
+```text
+周期 0: 需求 1500 字节 → ceil(1500/600) = 3 个 RU
+周期 1: 需求 1200 字节 → ceil(1200/600) = 2 个 RU
+周期 2: 需求 1800 字节 → ceil(1800/600) = 3 个 RU
+周期 3: 需求 1000 字节 → ceil(1000/600) = 2 个 RU
+```
+
+虽然平均需求稳定在 2~3 个 RU，但每个周期都严格按当前需求重新分配，就会出现频繁抢占/释放。
+
+#### 10.1.2 需求抖动的负面影响
+
+| 影响 | 说明 |
+|------|------|
+| RU 频繁抢占/释放 | 上一周期刚 confirm 的 RU，下一周期因需求下降被释放，再下一周期又要重新预分配 |
+| FI 位图剧烈变化 | 每个 FI 周期 `busy` 位图变化大，控制信道开销增加，邻居视图不稳定 |
+| 发送机会不连续 | MAC 刚刚适配在某个 RU 上发送数据，下一周期该 RU 丢失，需重新调度 |
+| 端到端时延抖动 | 资源不稳定导致排队时延呈现 80 ms 级别的跳变 |
+| 冲突概率增加 | 频繁预分配新 RU，每个新 RU 都要经过 announce→confirm，confirm 失败率上升 |
+| 能量效率下降 | 频繁发送 FI、频繁切换收发状态，增加功耗 |
+
+#### 10.1.3 好的解决办法
+
+1. **迟滞策略（hysteresis）**
+   新增 RU 的阈值设为 `demand > granted + H`，释放 RU 的阈值设为 `demand < granted - H`。例如 H=1：
+   ```text
+   当前 granted=2
+   demand=3 时不增（3 ≤ 2+1）
+   demand=4 时增到 3
+   demand=1 时减到 1
+   ```
+   这样需求在 2~3 之间小幅波动时，RU 数保持稳定。
+
+2. **滑动平均/指数平滑**
+   不用当前周期瞬时需求，而是用历史需求的滑动平均值：
+   ```c
+   smoothedDemand = α * currentDemand + (1-α) * smoothedDemand;
+   ```
+   α 取 0.3~0.5，可显著平滑突发流量。
+
+3. **最小保留资源（min grant）**
+   为每条活跃链路维持至少 1 个 RU，避免从零开始。只有当链路长时间无数据时才完全释放。
+
+4. **增量调整（step=1）**
+   每个周期最多只增减 1 个 RU，而不是一次性补齐差额。这样即使需求突变，资源也是渐进变化。
+
+5. **释放延迟（release hold-off）**
+   需求下降后不立即释放 RU，而是等待 2~3 个周期确认需求真的下降。适合突发型业务。
+
+6. **按优先级区分策略**
+   高优先级业务使用更激进的分配策略（快速增加、慢速释放），低优先级业务使用更保守策略。
+
+### 10.2 FI 与控制消息竞争
+
+#### 10.2.1 控制子帧承载哪些消息
+
+`fillControlSdu()`（`mac/src/tx_mac_task.c:4235`）遍历 `nw_sdu_type_t` 枚举，把所有 NW 层控制消息按优先级放入控制子帧。这些消息包括（`nw/inc/nw_buffer.h:30`）：
+
+| 消息类型 | 说明 |
+|---------|------|
+| `NW_RANDOM_ACCESS_REQUEST` | 随机接入请求 |
+| `NW_RANDOM_ACCESS_RESPONSE` | 随机接入响应 |
+| `NW_JOIN_IN_NW_REQUEST` | 入网请求 |
+| `NW_JOIN_IN_NW_CONFIRM` | 入网确认 |
+| `NW_BANDWIDTH_REQUEST` | 带宽请求（DYN_SF_SCHDL） |
+| `NW_BANDWIDTH_GRANT` | 带宽授权（DYN_SF_SCHDL） |
+| `NW_BANDWIDTH_CONFIRM` | 带宽确认 |
+| `NW_BANDWIDTH_USED_UPDATE` | 带宽使用更新 |
+| `NW_BANDWIDTH_FI` | 帧信息（DYNAMIC_SF_ALLOC） |
+| `NW_ROUTE_REQUEST/RESPONSE/CONFIRM/ERROR` | 路由相关消息 |
+| `NW_LINK_CONFIRM_REQUEST/RESPONSE` | 链路确认 |
+| `NW_LEAVE_IND` | 离网指示 |
+| `NW_HELLO` / `NW_HEART_BEAT_CHECK` | 心跳/保活 |
+| `NW_ROUTE_UPDATE` / `NW_BAND_CHANGE` | 路由/频段更新 |
+| `NW_TIMING_ADJUST_REQUEST` / `NW_TIMING_CALIBRATION` | 时间同步校准 |
+| `NW_FATHER_LOST_UPDATE` / `NW_FATHER_LOST_UPDATE_ACK` | 父节点丢失更新 |
+| `NW_MTC_NET_CONGESTIION_IND` / `NW_MTC_ROUTE_NEGO_MSG` | MTC 相关 |
+
+#### 10.2.2 竞争场景举例
+
+场景：网络刚启动，多个节点同时尝试入网。
+
+```text
+rf=N, sf=2/3 控制子帧
+├── 节点 A 的 NW_JOIN_IN_NW_REQUEST
+├── 节点 B 的 NW_JOIN_IN_NW_REQUEST
+├── 节点 C 的 NW_JOIN_IN_NW_CONFIRM
+├── 节点 A 的 NW_BANDWIDTH_FI
+└── 节点 B 的 NW_BANDWIDTH_FI
+```
+
+如果多个 join request 和 FI 同时排队，而每个控制子帧只能承载有限字节（取决于控制信道容量），就会出现：
+- FI 被推迟到下一个控制子帧发送；
+- 入网确认延迟；
+- 新节点在还没收到 FI 的情况下就开始发送数据，增加冲突。
+
+#### 10.2.3 缓解办法
+
+1. **FI 独立发送或高优先级队列**
+   给 FI 设置更高优先级，确保每个周期至少能发一次，其他非紧急控制消息可延迟。
+
+2. **控制子帧数量动态调整**
+   入网阶段或高负载时临时增加 `controlSubFrameNum`，稳定后减少。
+
+3. **控制消息合并/压缩**
+   多个小控制消息合并到一个 SDU 中；对 FI 中的空闲 RU 使用压缩编码。
+
+4. **错峰发送 FI**
+   不是所有节点都在周期起点发 FI，而是按节点 ID 分散到周期内不同帧，降低单帧控制信道峰值。
+
+5. **限制非关键控制消息频率**
+   例如心跳、路由更新等可以降低周期，优先保证 FI、join confirm 等关键消息。
 
 ## 11. 关键代码路径索引
 
