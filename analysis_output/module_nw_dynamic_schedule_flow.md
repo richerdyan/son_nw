@@ -439,6 +439,55 @@ FI 总负载 = 8 × 260 = 2080 字节 / 20 ms = 104 字节/ms
 6. **按优先级区分策略**
    高优先级业务使用更激进的分配策略（快速增加、慢速释放），低优先级业务使用更保守策略。
 
+#### 10.1.4 已实现的代码策略
+
+当前代码已在 `nw/src/nw_resource_grant.c` 中实现**迟滞 + 增量调整 + 优先释放 waiting RU** 的组合策略。
+
+**新增宏定义**（`nw/src/nw_resource_grant.c`）：
+
+```c
+#define DEMAND_JITTER_HYSTERESIS           (1)
+#define DEMAND_JITTER_MAX_STEP             (1)
+```
+
+**核心逻辑在 `preAllocate_new_resource()`**：
+
+```c
+waitingNum     = pBandInfosOfLink->waitingForGrantResourceUnitNum;
+allocatedTotal = grantedNum + waitingNum;
+demandDiff     = (s16)totalDemandNum - (s16)allocatedTotal;
+
+if(demandDiff > DEMAND_JITTER_HYSTERESIS){
+    number = (u8)(demandDiff - DEMAND_JITTER_HYSTERESIS);
+    if(number > DEMAND_JITTER_MAX_STEP) number = DEMAND_JITTER_MAX_STEP;
+    search_available_resource(linkId+1, 0, number);
+}else if(demandDiff < -DEMAND_JITTER_HYSTERESIS){
+    number = (u8)(-demandDiff - DEMAND_JITTER_HYSTERESIS);
+    if(number > DEMAND_JITTER_MAX_STEP) number = DEMAND_JITTER_MAX_STEP;
+    release_resource_with_jitter(linkId+1, number);
+}
+// else: 需求在 [allocated-1, allocated+1] 范围内，保持不变
+```
+
+**新增 `release_resource_with_jitter()` 辅助函数**：
+
+释放 RU 时，先取消还在等待确认（pre-allocated）的 RU，避免把已经 confirm 的资源立即释放；如果 waiting RU 不够，再释放 granted RU。
+
+**效果举例**：
+
+| 周期 | 字节需求 | 需求 RU | allocated | 动作 |
+|------|---------|--------|-----------|------|
+| 0 | 1500 | 3 | 0 | 差值 3 > 1，新增 1 → allocated=1 |
+| 1 | 1200 | 2 | 1 | 差值 1，在 [-1,1] 内，保持 |
+| 2 | 1800 | 3 | 1 | 差值 2 > 1，新增 1 → allocated=2 |
+| 3 | 1000 | 2 | 2 | 差值 0，保持 |
+| 4 | 600 | 1 | 2 | 差值 -1，保持 |
+| 5 | 0 | 0 | 2 | 差值 -2 < -1，释放 1 → allocated=1 |
+
+这样需求在 2~3 RU 之间小幅波动时，分配数保持稳定，避免了频繁抢占/释放。
+
+> 注：`DEMAND_JITTER_HYSTERESIS` 和 `DEMAND_JITTER_MAX_STEP` 可根据业务特征调整。例如视频业务可把 `MAX_STEP` 调大以快速响应码率变化，而物联网小数据业务可保持 step=1。
+
 ### 10.2 FI 与控制消息竞争
 
 #### 10.2.1 控制子帧承载哪些消息
@@ -515,6 +564,7 @@ rf=N, sf=2/3 控制子帧
 | FI 发送 | `nw/src/nw_resource_grant.c` | `send_frameInformation()` |
 | RU→sfAssignMap | `nw/src/nw_resource_grant.c` | `update_tx_rx_sf_schdl()` |
 | 冲突检测/确认/预分配 | `nw/src/nw_resource_grant.c` | `detect_resource_conflict()` / `confirm_preAllocate_resource()` / `preAllocate_new_resource()` |
+| 需求抖动抑制（迟滞/增量/优先释放 waiting） | `nw/src/nw_resource_grant.c` | `preAllocate_new_resource()` / `release_resource_with_jitter()` |
 | 空闲 RU 搜索（含随机起点 + 2-hop 判据） | `nw/src/nw_resource_grant.c` | `search_available_resource()` |
 | 2-hop bitmap 发送填充 | `nw/src/nw_resource_grant.c` | `send_frameInformation()` |
 | 2-hop bitmap 接收解析 | `nw/src/nw_resource_grant.c` | `update_resourceAllocateTable_rcvFI()` |
