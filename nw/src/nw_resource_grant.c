@@ -39,6 +39,14 @@ extern "C" {
 #define ALLOCATION_FRAME_PERIOD            (8)
 #define NUMBER_SUBFRAME_PER_RESOURCEUNIT   (2)  
 
+/* hysteresis to suppress demand jitter: only change allocation when demand
+ * differs from current allocation by more than this margin, and limit the
+ * change per FI period to avoid frequent RU pre-emption/release. */
+#define DEMAND_JITTER_HYSTERESIS           (1)
+#define DEMAND_JITTER_MAX_STEP             (1)
+
+static void release_resource_with_jitter(u8 dstNodeId, u8 number);
+
 
 /*! PHY FRAME TYPE */
 typedef enum
@@ -586,6 +594,9 @@ void preAllocate_new_resource()
     u8 linkId;
     u8 totalDemandNum;
     u8 grantedNum;
+    u8 waitingNum;
+    u8 allocatedTotal;
+    s16 demandDiff;
     u8 number;
     u8 startPos;
 
@@ -606,15 +617,28 @@ void preAllocate_new_resource()
 
                 totalDemandNum =  pBandDemandInfos->totalDemandDataSfNum;
                 grantedNum     =  pBandInfosOfLink->grantedResourceUnitNum;
+                waitingNum     =  pBandInfosOfLink->waitingForGrantResourceUnitNum;
+                allocatedTotal =  grantedNum + waitingNum;
 
-                if(totalDemandNum > grantedNum){                //demand > granted, need request new resource
-                    number = totalDemandNum - grantedNum;
+                demandDiff = (s16)totalDemandNum - (s16)allocatedTotal;
+
+                if(demandDiff > DEMAND_JITTER_HYSTERESIS){
+                    //demand is larger than current allocation, request new resource
+                    number = (u8)(demandDiff - DEMAND_JITTER_HYSTERESIS);
+                    if(number > DEMAND_JITTER_MAX_STEP){
+                        number = DEMAND_JITTER_MAX_STEP;
+                    }
                     startPos = 0;
                     search_available_resource(linkId+1, startPos, number);
-                }else if(totalDemandNum < grantedNum){              //demand < granted, need release resource
-                    number = grantedNum - totalDemandNum;
-                    release_granted_resource(linkId+1, number);
+                }else if(demandDiff < -DEMAND_JITTER_HYSTERESIS){
+                    //demand is smaller than current allocation, release resource
+                    number = (u8)(-demandDiff - DEMAND_JITTER_HYSTERESIS);
+                    if(number > DEMAND_JITTER_MAX_STEP){
+                        number = DEMAND_JITTER_MAX_STEP;
+                    }
+                    release_resource_with_jitter(linkId+1, number);
                 }
+                //else: demand is within hysteresis margin, keep current allocation stable
 
                 update_bandDemand_localNodeBase(linkId+1);
             }
@@ -726,6 +750,65 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number/*, u32 *resour
 
     return preAllocatedNum;
 
+}
+
+/**
+  ****************************************************************************************
+  * @brief release resource with jitter suppression.
+  *        Try to cancel waiting (pre-allocated) resources first, then release granted ones.
+  *        
+  * @param[in] u8 number:    the number of resource need to release,must be large than 0
+  * @param[in] u8 dstNodeId: the destination Ndoe id of point to point link
+  *
+  * @return void
+  * 
+  * @note   called only by preAllocate_new_resource() to enforce demand jitter hysteresis
+  ****************************************************************************************
+  */
+static void release_resource_with_jitter(u8 dstNodeId, u8 number)
+{
+    int i;
+    u8 releasedNum;
+    bandInfosOfLink_t *        pBandInfosOfLink;
+    resourceAllocateStatus_t * pResourceAllocateStatus;
+    u32 *                      pResourceMap;
+
+    pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId-1];
+    releasedNum = 0;
+
+    //step 1: cancel waiting (pre-allocated) resources first
+    pResourceMap = &pBandInfosOfLink->resourceOfWaitUsedMap;
+    for(i = 0; (i < resourceUnitNum) && (releasedNum < number); i++){
+        if((*pResourceMap & (1L << i)) > 0){
+            pResourceAllocateStatus = &resourceAllocateTable[i];
+
+            //clear from waiting map
+            *pResourceMap &= ~(1L << i);
+            pBandInfosOfLink->waitingForGrantResourceUnitNum -= 1;
+
+            //update FI resource status
+            frameResourceInfos.resourceUnitStatus[i].busy    = 0;
+            frameResourceInfos.resourceUnitStatus[i].ptpFlag = 0;
+            frameResourceInfos.resourceUnitStatus[i].srcNodeId = 0;
+            frameResourceInfos.resourceUnitStatus[i].dstNodeId = 0;
+
+            //update resource allocate table
+            pResourceAllocateStatus->busy = 0;
+            pResourceAllocateStatus->newFlag = 0;
+            pResourceAllocateStatus->nodeId  = 0;
+            pResourceAllocateStatus->ptpNodeMap = 0;
+            pResourceAllocateStatus->nodeIdFromDstFi = 0;
+            pResourceAllocateStatus->reportFiNodeMap = 0;
+            pResourceAllocateStatus->twoHopNodeMap = 0;
+
+            releasedNum += 1;
+        }
+    }
+
+    //step 2: if still need release, release granted resources
+    if(releasedNum < number){
+        release_granted_resource(dstNodeId, number - releasedNum);
+    }
 }
 
 /**
