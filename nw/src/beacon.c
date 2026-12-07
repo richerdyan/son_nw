@@ -897,7 +897,11 @@ u8 nw_beacon_receive_hdl_new(void* sduPtr, u32 length)
         plLog(INF, "DYN_SCHDL: nw_scheduler_init \n");
         #elif defined(DYNAMIC_SF_ALLOC)
         nw_resource_grant_init(max_node_cnt);
+        #ifdef DYNAMIC_SF_ALLOC_MFTDMA
+        plLog(INF, "DYNAMIC_SF_ALLOC_MFTDMA: nw_resource_grant_init \n");
+        #else
         plLog(INF, "DYNAMIC_SF_ALLOC: nw_resource_grant_init \n");
+        #endif
         #else
         nw_sf_schdl_table_calc(max_node_cnt);
         #endif

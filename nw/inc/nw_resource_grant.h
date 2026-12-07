@@ -42,7 +42,10 @@ typedef struct
     u8 nodeIdOfFI;            //node id of frame information
     u8 resourceNum;           //number of total resource units
     resourceUnitStatus_t  resourceUnitStatus[MAX_RESOURCE_UNIT_NUM];
-    u32 twoHopBitmap[MAX_RESOURCE_UNIT_NUM]; //2-hop occupancy bitmap for each resource unit
+    u32 twoHopBitmap[MAX_RESOURCE_UNIT_NUM]; //2-hop occupancy bitmap; MFTDMA: reported TX occupancy
+#ifdef DYNAMIC_SF_ALLOC_MFTDMA
+    u32 rxNodeBitmap[MAX_RESOURCE_UNIT_NUM]; //reported RX occupancy for direction-aware reuse
+#endif
 }frameResourceInfos_t;
 
 // resource request message body
@@ -177,7 +180,7 @@ void init_tx_rx_sf_schdl(u8 sf0Num, u8 controlSubFrameNum,u8 maxNodeNum);
 //update subframe schedule in data region based on updated resourceAllocateTable
 void update_tx_rx_sf_schdl();
 
-/* Integration wrappers for Mesh dynamic scheduling (DYNAMIC_SF_ALLOC). */
+/* Integration wrappers for Mesh dynamic scheduling and its MFTDMA variant. */
 void nw_resource_grant_init(u8 maxNodeNum);
 void nw_resource_grant_fi_rx_hdl(void *msgBody);
 void nw_resource_grant_periodic_update(void);

@@ -1,5 +1,7 @@
 # Mesh 动态时隙调度流程（nw_resource_grant.c）
 
+> 实现选择：本文描述 `DYNAMIC_SF_ALLOC` 调度器的基础流程。当前原实现已增加基于 `srcNodeId/dstNodeId + connectMap` 的典型暴露节点复用；启用 `DYNAMIC_SF_ALLOC_MFTDMA` 后，则由 `nw/src/nw_resource_grant_mftdma.c` 提供同一组初始化、周期更新和 FI 接收接口，并采用 TX proposal、RX selection、双向确认及 TX/RX 分向占用传播。
+
 ## 1. 帧结构基础
 
 ### 1.1 时域分层
@@ -46,9 +48,9 @@ resourceUnitMapTable.resourceUnitPos[ruIdx] = {
 
 - 同一 RU 在 32 帧内重复 4 次（`32 / 8 = 4`），保证周期性资源。
 - `busy=2` 且 `srcNodeId==myNodeId` → `SF_TX_DATA`, `nodeId=dstNodeId`
-- `busy=2` 且 `srcNodeId!=myNodeId` → `SF_RX_DATA`, `nodeId=srcNodeId`
+- `busy=2` 且 `srcNodeId!=myNodeId`、`dstNodeId==myNodeId` → `SF_RX_DATA`, `nodeId=srcNodeId`；目的不是本节点时为 `SF_NO_ACTION`
 - `busy=1` 且 `srcNodeId==myNodeId` → `SF_NO_ACTION`（本节点预占但尚未 confirm，不实际发送）
-- `busy=1` 且 `srcNodeId!=myNodeId` → `SF_RX_DATA`, `nodeId=srcNodeId`（监听邻居是否发送）
+- `busy=1` 且 `srcNodeId!=myNodeId`、`dstNodeId==myNodeId` → `SF_RX_DATA`, `nodeId=srcNodeId`（监听向本节点提议发送的邻居）；目的不是本节点时为 `SF_NO_ACTION`
 - `busy=0` → `SF_NO_ACTION`
 - （注1）u8  action;///< 0: no action; 1: rx data; 2: tx data; 3: search beacon(detect pss) 4: tx beacon with pss(sf0); 5: otx - （注2）beacon(sf1); 6: rx beacon; 7: tx ctrl data;
 - （注2）nodeId;///< when rx, nodeId is rxed; when tx, nodeId is destination node Id. 0x3f is broadcast Id.
@@ -146,10 +148,9 @@ void nw_resource_grant_periodic_update(void)
     update_frameInformation(NULL, 1);        // 4. detect冲突 / confirm预分配 / 新预分配
 
     send_frameInformation();                 // 5. 广播 FI（放入 TX_MAC 控制队列）
-    init_frameInformation();                 // 6. 根据本地 granted/waiting RU 重建 FI
-    init_resourceAllocateTable();            // 7. 根据本地 granted/waiting RU 重建 resourceAllocateTable
-
-    update_tx_rx_sf_schdl();                 // 8. 刷新 sfAssignMap
+    update_tx_rx_sf_schdl();                 // 6. 按合并后的 FI 刷新 sfAssignMap
+    init_frameInformation();                 // 7. 根据本地 granted/waiting RU 重建 FI
+    init_resourceAllocateTable();            // 8. 根据本地 granted/waiting RU 重建 resourceAllocateTable
 }
 ```
 
@@ -164,13 +165,14 @@ t=0 ms (rf=N, sf=0)    nw_resource_grant_periodic_update() 开始
                        ├── confirm_preAllocate_resource(): 上一周期预分配无冲突则 busy=1→2
                        ├── preAllocate_new_resource(): 按需求搜索新的空闲 RU
                        ├── send_frameInformation(): 广播 FI
+                       ├── update_tx_rx_sf_schdl(): 按合并后的 FI 刷新 sfAssignMap
                        ├── init_frameInformation(): 用 granted/waiting RU 重建本地 FI
-                       ├── init_resourceAllocateTable(): 用 granted/waiting RU 重建本地视图
-                       └── update_tx_rx_sf_schdl(): 刷新 sfAssignMap
+                       └── init_resourceAllocateTable(): 用 granted/waiting RU 重建本地视图
 
 t=0~10 ms (rf=N, sf=2/3)  FI 在控制子帧发出
 
-t=0~80 ms                邻居收到 FI，更新 resourceAllocateTable & frameResourceInfos
+t=0~80 ms                邻居收到 FI，更新 resourceAllocateTable & frameResourceInfos，
+                         并立即刷新 sfAssignMap
 
 t=80 ms (rf=N+8, sf=0)   下一周期：检测上一周期预分配是否冲突
                          无冲突 → busy=1→2 正式占用
@@ -210,6 +212,7 @@ stateDiagram-v2
     PreAllocated --> Allocated : 下一周期无邻居冲突（confirm）
     PreAllocated --> Free : 邻居也预分配/占用该 RU（conflict）
     Allocated --> Free : 数据发送完成 / 需求下降（release）
+    Allocated --> Free : 其他 owner 或 2-hop 占用（conflict）
 ```
 
 - **Free (busy=0)**：无节点占用。
@@ -230,13 +233,15 @@ flowchart TD
     I --> J[confirm_preAllocate_resource 检查 1-hop + 2-hop]
     J --> K[preAllocate_new_resource 随机起点搜索空闲 RU]
     K --> L[send_frameInformation 广播 FI + twoHopBitmap]
-    L --> M[init_frameInformation]
-    M --> N[init_resourceAllocateTable]
-    N --> O[update_tx_rx_sf_schdl 刷新 sfAssignMap]
+    L --> M[update_tx_rx_sf_schdl 刷新 sfAssignMap]
+    M --> N[init_frameInformation]
+    N --> O[init_resourceAllocateTable]
     O --> P[MAC/L1C 按 sfAssignMap 收发]
     Q[RxMac 收到 NW_BANDWIDTH_FI] --> R[RX_NW_BANDWIDTH_FI_RX_IND]
     R --> S[nw_resource_grant_fi_rx_hdl]
     S --> T[更新 resourceAllocateTable、frameResourceInfos 和 twoHopNodeMap]
+    T --> U[update_tx_rx_sf_schdl 立即刷新 sfAssignMap]
+    U --> P
 ```
 
 ## 6. 分布式握手：Announce / Confirm / Release
@@ -257,9 +262,11 @@ flowchart TD
   ```c
   pFImsg->frameResourceInfos.twoHopBitmap[idx] = resourceAllocateTable[idx].reportFiNodeMap;
   ```
-- **接收 FI 时**：发送者是本节点的 1-hop 邻居，因此发送者自己的 bit 不属于 2-hop，需要排除；剩余 bit 就是 2-hop 占用者。
+- **接收 FI 时**：发送者是本节点的 1-hop 邻居，因此发送者自己的 bit 不属于 2-hop，需要排除；同时排除本节点，避免邻居回传本节点的报告位后形成自冲突；剩余 bit 作为 2-hop 占用信息。
   ```c
-  twoHopMap = pMsg->twoHopBitmap[i] & ~(1L << (nodeIdOfFI - 1));
+  twoHopMap = pMsg->twoHopBitmap[i]
+            & ~(1L << (nodeIdOfFI - 1))
+            & ~(1L << (myNodeId - 1));
   pResourceAllocateStatus->twoHopNodeMap |= twoHopMap;
   ```
 
@@ -284,7 +291,7 @@ flowchart TD
   两者重新选择不冲突的 RU
 ```
 
-> 说明：该机制把冲突检测范围从 1-hop 扩展到 2-hop，等效于 MfTDMA 的 2-hop 复用约束。`SUPPORT_PTP_OPTIMIZE` 仍保持关闭，2-hop 通过新增的 bitmap 字段实现。
+> 说明：该机制把冲突检测范围从 1-hop 扩展到 2-hop，在占用信息覆盖范围上借鉴了 MfTDMA 的两跳约束，但不具备其方向感知的暴露节点复用能力。`SUPPORT_PTP_OPTIMIZE` 仍保持关闭，2-hop 通过新增的 bitmap 字段实现。
 
 ## 7. 多跳示例：A → B → C
 
@@ -341,6 +348,39 @@ sequenceDiagram
 | 资源释放 | 本地根据需求释放 | 显式 Release 广播 |
 | 搜索起点 | 按节点 ID 随机打散 | 通常随机或 hash |
 | 抖动抑制 | 无 | 迟滞策略 |
+
+### 8.1 冲突检测与暴露节点处理的差异
+
+改进后的 `DYNAMIC_SF_ALLOC` 与 MfTDMA 都能处理典型暴露节点，但信息表达和协商方式不同：前者复用现有 FI 的 `srcNodeId/dstNodeId` 并结合拓扑 `connectMap`，后者维护显式 TX/RX 方向位图并由接收端选择。
+
+| 对比项 | 改进后 `DYNAMIC_SF_ALLOC` | 当前 MfTDMA 实现 |
+|------|---------------------------|------------------|
+| 决策方式 | 发送端依据链路端点和拓扑搜索、预占 RU | 发送端提出候选时隙，接收端选择并确认 |
+| 冲突信息 | FI 链路端点、邻居表、`connectMap`、`twoHopNodeMap` | 本地 TX/RX 状态 + 外部 TX/RX 位图 |
+| 分配前检测 | 检查已有接收者是否受新发送端影响、已有发送者是否影响新目的端 | 根据本地状态和外部 TX/RX 方向判断 |
+| 信息不足时 | 禁止方向复用，回退到保守两跳约束 | 按当前外部视图和超时处理 |
+| FI 开销 | 不新增字段 | 增加 `rxNodeBitmap` |
+
+当前搜索仍优先选择完全空闲 RU；存在占用时，则由 `isExposedResourceReusable()` 对每条已知 `S→R` 与新链路 `T→U` 检查：
+
+```text
+R不能是T的干扰邻居
+S不能是U的干扰邻居
+方向信息必须完整
+```
+
+以经典拓扑为例：
+
+```text
+A ← B    C → D
+    B ↔ C
+```
+
+即已有 `B → A`，C 希望建立 `C → D`。如果 A 不是 C 的干扰邻居，且 `connectMap` 表明 B 不是 D 的干扰邻居，C 可以复用该 RU。FI 合并时会保留 C 的本地 TX 状态，D 只将目的为自己的 RU 设置为 `SF_RX_DATA`，因此两条链路可以并行。
+
+如果 A 是 C 的干扰邻居、B 是 D 的干扰邻居，或者只有 bitmap 报告而无法恢复链路端点，则禁止复用。`search_available_resource()`、`confirm_preAllocate_resource()` 和 `detect_resource_conflict()` 使用同一方向判据，避免只在新分配阶段支持复用而遗漏已授权资源。
+
+此外，`update_resourceAllocateTable_rcvFI()` 计算 `twoHopMap` 时同时排除 FI 发送者和 `myNodeId`，避免邻居回传本节点报告位后形成自冲突。
 
 ## 9. FI 周期与节点数、控制子帧数的关系
 
@@ -661,9 +701,218 @@ rf=N, sf=2/3 控制子帧
 | RU→sfAssignMap | `nw/src/nw_resource_grant.c` | `update_tx_rx_sf_schdl()` |
 | 冲突检测/确认/预分配 | `nw/src/nw_resource_grant.c` | `detect_resource_conflict()` / `confirm_preAllocate_resource()` / `preAllocate_new_resource()` |
 | 需求抖动抑制（迟滞/增量/积压/优先释放 waiting） | `nw/src/nw_resource_grant.c` | `preAllocate_new_resource()` / `release_resource_with_jitter()` |
-| 空闲 RU 搜索（含随机起点 + 2-hop 判据） | `nw/src/nw_resource_grant.c` | `search_available_resource()` |
+| 空闲 RU 搜索（随机起点 + 完全空闲/方向复用判据） | `nw/src/nw_resource_grant.c` | `search_available_resource()` / `isExposedResourceReusable()` |
 | 2-hop bitmap 发送填充 | `nw/src/nw_resource_grant.c` | `send_frameInformation()` |
 | 2-hop bitmap 接收解析 | `nw/src/nw_resource_grant.c` | `update_resourceAllocateTable_rcvFI()` |
 | FI 空口分发 | `mac/src/rx_mac_task.c` | `get_networkSduType()` |
 | FI 消息处理 | `nw/src/nw_task.c` | `case RX_NW_BANDWIDTH_FI_RX_IND` |
 | 周期触发 | `nw/src/nw_access.c` | `done_for_currsf()` |
+
+
+## 12. 动态与静态资源调度的复杂度和内存开销
+
+本节比较当前改进版 `DYNAMIC_SF_ALLOC` 与静态资源调度。为避免混淆，分别考虑静态表生成、静态周期更新、动态 FI 周期和动态 FI 接收；内存只统计调度器全局对象，不包括路由表、MAC 队列和函数栈。
+
+设：
+
+```text
+N = 节点数，最大32
+R = RU数，默认24，最大32
+F = 超帧子帧数，32×10=320
+d = 本节点一跳邻居数
+```
+
+当前 `STATIC_SF_ALLOC` 和 `DYNAMIC_SF_ALLOC` 可同时存在，因此还需要区分“静态替代口径”和“双宏并存的动态新增口径”。
+
+### 12.1 计算复杂度
+
+| 阶段 | 静态资源调度 | 改进版 `DYNAMIC_SF_ALLOC` |
+|------|--------------|----------------------------|
+| 初始化/重建 | 主要为 `O(F)`，约320个子帧处理 | `O(F + N×R)` |
+| 周期需求更新 | `O(N + F_region×d)` | 通常为 `O(N×R + F)` |
+| 空闲RU搜索 | 无分布式RU搜索 | 最坏 `O(N²×R)` |
+| 邻居信息接收 | 无FI处理 | 每个FI约 `O(N×R + F)` |
+| 控制消息 | 无周期FI | 每节点每80ms发送一次FI |
+| 拓扑变化 | 重新生成静态表 | 重建方向视图并重新检查RU冲突 |
+
+#### 静态调度
+
+静态表 `sf[32][10]` 的生成主要遍历：
+
+```text
+32个无线帧 × 10个子帧 = 320项
+```
+
+表生成本身接近固定成本，不随FI邻居报告数量增长。
+
+周期目的节点分配还会遍历当前区域子帧，并在每个子帧上检查有需求的邻居。当前一个区域为4个无线帧，即40个子帧，粗略上界为：
+
+```text
+N + 40×d
+```
+
+当 `N=32`、`d=31` 时，约为一千多次简单判断，且没有FI接收和两跳方向冲突分析。
+
+#### 动态调度
+
+动态周期的大部分操作是 `O(N×R)`：
+
+- 更新每条链路需求；
+- 扫描Granted/Waiting RU；
+- 重建FI和本地资源表；
+- 更新 `sfAssignMap`。
+
+默认情况下：
+
+```text
+N×R = 32×24 = 768
+```
+
+但暴露节点复用引入了额外检查。`search_available_resource()` 在资源不足时可能执行：
+
+```text
+每条链路扫描RU
+    → 每个被占用RU调用isExposedResourceReusable()
+        → 再遍历最多N个FI报告者
+```
+
+因此最坏上界为：
+
+```text
+O(N²×R)
+```
+
+代入默认值：
+
+```text
+32×32×24 = 24576次报告者/链路检查
+```
+
+这是偏悲观的上界。RU完全空闲时会走快速判据，不进入完整方向检查；找到足够RU后也会提前停止。
+
+FI接收也有额外成本。每个FI中，正式占用项会调用 `isAllocatedResource()` 和 `isPreAllocatedResource()`，而这两个函数会扫描本地链路。单个邻居FI约为：
+
+```text
+O(N×R + F)
+```
+
+若每周期收到d个FI，则约为：
+
+```text
+O(d×N×R + d×F)
+```
+
+因此，动态调度的主要CPU风险不是简单的RU位图遍历，而是**候选RU搜索、每RU的报告者遍历，以及多个邻居FI的重复链路查找**。
+
+### 12.2 静态内存开销
+
+#### 两种方案共享
+
+`sfAssignMap[32][10]` 中每个 `sf_schdl_t` 为5字节：
+
+```text
+32×10×5 = 1600字节
+```
+
+这部分两种方案都需要，不应算作动态新增。
+
+#### 静态调度器主要全局对象
+
+| 对象 | 估算大小 |
+|------|----------|
+| `sf[32][10]` | 320 B |
+| `allocSfNum[8]` | 8 B |
+| `byteNumOf2Sfs/byteNumOfSf0/byteNumOfSf1` | 464 B |
+| `sfNums[32]` | 128 B |
+| `prbT`、SF1统计常量等 | 约11 B |
+| **静态新增小计** | **约931 B** |
+| 加上共享 `sfAssignMap` | **约2.53 KB** |
+
+未计入函数局部数组和路由表。
+
+#### 动态调度新增全局对象
+
+以下按32位默认对齐计算；关键结构体大小已用GCC核对。
+
+| 对象 | 计算 | 大小 |
+|------|------|------|
+| `resourceAllocateTable` | 32 × 16 B | 512 B |
+| `frameResourceInfos` | 编译器实测 | 228 B |
+| `bandInfosOfLocalNode` | 编译器实测 | 388 B |
+| `resourceUnitMapTable` | 编译器实测 | 65 B |
+| `resourceLinkReports` | 32 × 32 × 3 B | 3072 B |
+| `dataSfDemand` 动态字段增量 | 32 × 4 B | 128 B |
+| **动态新增小计** |  | **4393 B，约4.29 KiB** |
+
+其中最大的单项是：
+
+```text
+resourceLinkReports ≈ 3 KB
+```
+
+它用于保存每个FI报告者、每个RU的链路方向，是支持暴露节点复用新增的本地内存，不增加空口开销。
+
+#### 实际总内存对比
+
+按源码中的静态对象全部保留估算：
+
+| 口径 | 每节点内存 |
+|------|------------|
+| 静态调度：共享表 + 静态对象 | 约2.53 KB |
+| 动态调度新增对象 | 约4.39 KB |
+| 双宏同时保留时的总量 | 约6.92 KB |
+| 如果链接阶段完全删除静态旧表，仅保留共享表和动态对象 | 约5.99 KB |
+
+因此，按当前源码和双宏并存口径，**动态调度每节点约增加4.4 KB，静态与动态总内存之比约为1:2.7。**
+
+这不包括FI发送时从内存池申请的SDU block、MAC控制队列、路由表、函数栈，以及编译器未链接掉的旧代码差异。
+
+### 12.3 空口开销比较
+
+静态调度没有动态FI周期广播。当前改进版DFA的FI结构为228字节，不含控制头：
+
+```text
+每节点每80ms发送一次FI
+每节点FI速率：228 / 0.08 = 2850字节/秒
+```
+
+32个节点都发送时，全网FI原始载荷约为：
+
+```text
+32 × 228 / 0.08 = 91200字节/秒
+```
+
+即约 **89 KiB/s**，还不包括控制消息头、Beacon、MTC路由协商、重传和排队开销。
+
+此外，虽然默认只有24个实际RU，但FI结构按最大32个RU固定发送，因此仍有压缩空间。
+
+### 12.4 适用场景结论
+
+静态调度更适合：
+
+- 拓扑和业务较稳定；
+- 内存和控制信道非常有限；
+- 节点数较多但业务模型简单；
+- 不需要根据短期需求快速调整RU；
+- 可以接受固定发送权和较低空间复用率。
+
+其优势是计算量可预测、全局内存小、没有FI周期开销和分布式协商状态。
+
+动态调度更适合：
+
+- 业务需求变化明显；
+- 需要按下一跳动态分配RU；
+- 需要利用暴露节点提高空间复用；
+- 可以接受每节点数千字节额外内存和FI控制开销。
+
+其代价是每节点约增加4.4 KB、最坏 `O(N²×R)` 的候选RU搜索、每周期FI发送和接收处理，以及更复杂的超时、冲突和路由切换处理。
+
+### 12.5 优先优化方向
+
+1. **把 `resourceLinkReports` 稀疏化**：当前固定3072 B，可改为每RU只保存少量活跃链路，避免按“节点数×RU”分配。
+2. **每周期预计算方向冲突视图**：不要在每次候选RU搜索时重复遍历所有报告者，先形成每RU的已知链路集合或目的节点复用缓存。
+3. **建立本地RU→目的链路索引**：避免FI接收时反复调用扫描全部链路的 `isAllocatedResource()` 和 `isPreAllocatedResource()`。
+4. **FI按活跃RU可变长度编码**：默认24 RU时，可省去未使用8个RU对应的状态和位图开销。
+5. **按需求/拓扑/FI变化触发重算**：没有变化时不必完整重建所有表。
+
+总体上，静态方案胜在低开销和确定性，动态方案胜在资源适应性和空间复用。对当前32节点规模，约4.4 KB的每节点增量通常比CPU和FI控制信道开销更容易评估和接受；真正需要优先验证的是高邻居密度下的重复计算和控制子帧容量。

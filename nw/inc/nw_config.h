@@ -179,7 +179,13 @@ typedef enum
 
 #define STATIC_SF_ALLOC 
 
-#define DYNAMIC_SF_ALLOC    //only used to test dynamic allocation code
+#define DYNAMIC_SF_ALLOC    //Dynamic RU allocation with topology-aware exposed-node reuse
+// #define DYNAMIC_SF_ALLOC_MFTDMA    //MFTDMA negotiation and direction-aware RU reuse
+
+/* Keep the existing FI/MAC integration under the common dynamic-allocation guard. */
+#if defined(DYNAMIC_SF_ALLOC_MFTDMA) && !defined(DYNAMIC_SF_ALLOC)
+#define DYNAMIC_SF_ALLOC
+#endif
 
 
 #endif
