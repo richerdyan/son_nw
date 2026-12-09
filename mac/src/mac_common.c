@@ -3323,3 +3323,32 @@ reSegSduItem_t *reSegSduReassembleData(tDataSduHeader *pHeader, u8 *pData, u32 d
 }
 
 
+/**
+  ****************************************************************************************
+  * @brief  to do with radio link clear in mac layer based on node_list before radio link establish
+  
+  * @param node_list : the node lists to those  links established , now need to clear. bitmaps
+  *
+  * @return   void   
+  * 
+  * @note  
+  *      
+  ****************************************************************************************
+  */
+
+void mac_rlf_clear(u32 node_list)
+{
+	u8 i=0;
+    //clear am ENTITY or UM ENTITY
+    for(i=0;i<MAX_NODE_NUM;i++)
+	{
+		if(node_list & (1<<i))
+		{
+			nbrNodeOfflineRstTxMac(i+1);
+        	nbrNodeOfflineRstRxMac(i+1);
+        	nbrNodeOfflineRstCipher(i+1);
+		}
+	}
+}
+
+

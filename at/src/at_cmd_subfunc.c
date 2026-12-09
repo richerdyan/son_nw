@@ -779,7 +779,7 @@ void AT_Handle_intfDecNetwork_excute(char *pCmdStr, u32 *pNextState)
     pParams = AT_get_int(pParams,(int*)&intPara);  //get next parameter as a int, if next parameter is not a int, pPrarams return NULL
 
     if(!isDefault){   //not default value
-        if(intPara == 1 || intPara == 2){  //valid networkType
+        if(intPara == 1 || intPara == 2||intPara == 4){  //valid networkType
             networkType = (u8)intPara;
         }else{                                      //invalid networkType
             //error ,return
@@ -828,7 +828,7 @@ void AT_Handle_intfDecNetwork_excute(char *pCmdStr, u32 *pNextState)
             upDownResRatio  = (u8)intPara;
         }else{                                      //invalid upDownResRatio
             //error ,return
-            AT_Send_Error(AT_ERROR_INVALID_PARA);
+            //AT_Send_Error(AT_ERROR_INVALID_PARA);
             return;
         }
     }

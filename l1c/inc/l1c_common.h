@@ -27,7 +27,9 @@
 #define MAX_TX_BUFFER 4
 #define HARQ_FB_DBG_TAG 0
 #define RETX_WITH_FB_EN 1
-#define L1_CTPC_EN 0
+#ifndef L1_CTPC_EN
+#define L1_CTPC_EN 0/* CTPC OFF */
+#endif
 #define L1_OTPC_EN 0
 #define TX_PWR_FIXED 1
 
@@ -113,19 +115,24 @@ typedef struct {
 #ifdef ANTI_INTERFERE
 #ifndef COEXIST_OPTI_EN
     u16 intf_decision_fb : 1;
-    u16 reserve : 5;
+	u16 dsp_reset_ready : 1;
+    u16 reserve : 4;
 #else
+    u16 dsp_reset_ready : 1;
     u16 intf_decision_fb : 1;
     u16 coexist_nb_timing : 1;
-    u16 reserve : 4;
+    u16 reserve : 3;
 #endif
 #else
 #ifndef COEXIST_OPTI_EN
-    u16 reserved : 6;
-#else
-    u16 coexist_nb_timing : 1;
+    u16 dsp_reset_ready : 1;
     u16 reserved : 5;
+#else
+    u16 dsp_reset_ready : 1;
+    u16 coexist_nb_timing : 1;
+    u16 reserved : 4;
 #endif
+
 #endif	
 
 }dsp_rx_bitmap_t;

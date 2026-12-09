@@ -1136,7 +1136,7 @@ static u16 nw_gen_band_confirm_sdu(u8 *sdu, u8 half_flag, u8 method)
     else  //unicast
     {   	
        plLog(ERR, "DYN_SF_SCHDL: Method %d isn't supported. \n", method);
-       
+
     }
 
 #define TS_P
@@ -2580,7 +2580,7 @@ void nw_get_sf_schdl_infos_dyn(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_schdl_t* sf_sch
 					if(sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_BEACON_SF1)
                     {
 						//if(get_local_node_infos()->ctrlDataTxByte > 0)
-						if(ctrlSfNum)
+						if(1)
                         {
                             ptr->action = SF_TX_CTRL_DATA;
                             //get_local_node_infos()->ctrlDataTxByte = 0;

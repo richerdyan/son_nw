@@ -20,6 +20,7 @@
 #define RAND_M_SF_ALLOC
 
 //#define DYN_SF_SCHDL
+#define DYNAMIC_SF_ALLOC    //Dynamic RU allocation with topology-aware exposed-node reuse
 
 typedef enum
 {
@@ -38,7 +39,17 @@ typedef enum
 #define DEFAULT_NW_TYPE      (NW_MESH)
 #endif
 #else
+#ifdef DYN_SF_SCHDL
+#define DEFAULT_NW_TYPE      (NW_STAR) 
+#else
+
+#ifdef DYNAMIC_SF_ALLOC
+#define DEFAULT_NW_TYPE      (NW_MESH)
+#else 
 #define DEFAULT_NW_TYPE      (NW_D2D)    //default type is configured by AT cmd, here use default value NW_D2D under anti_interfere feature.
+#endif
+
+#endif
 #endif
 #else
 #define DEFAULT_NW_TYPE      (NW_MESH)  
@@ -157,7 +168,7 @@ typedef enum
 
 #define SOFT_VER                                  (1)
 
-#define DEFAULT_CTRL_SF_CONFIG_1                  (1)    //0: only sf2, 1: sf2 and sf3, 2:sf2,sf3,sf4, 3:sf2,sf3,sf4,sf5
+#define DEFAULT_CTRL_SF_CONFIG_1                  (0)    //0: one control sf, 1: two control sfs, 2: three control sfs, 3: four control sfs
 
 #define TA_SYNC_PERIOD_CONFIG_4                   (4)    //10 superframes
 
@@ -179,7 +190,7 @@ typedef enum
 
 #define STATIC_SF_ALLOC 
 
-#define DYNAMIC_SF_ALLOC    //Dynamic RU allocation with topology-aware exposed-node reuse
+//#define DYNAMIC_SF_ALLOC    //Dynamic RU allocation with topology-aware exposed-node reuse
 // #define DYNAMIC_SF_ALLOC_MFTDMA    //MFTDMA negotiation and direction-aware RU reuse
 
 /* Keep the existing FI/MAC integration under the common dynamic-allocation guard. */

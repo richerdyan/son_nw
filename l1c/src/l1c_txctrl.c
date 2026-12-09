@@ -1038,7 +1038,7 @@ u8 getMaxMcsSnr(u8 isDataSf, u8 targetNodeId)
             if ((myNodeId == 0) || (targetNodeId == 0) || (targetNodeId > max_node_cnt)
               || ((oneHopMap & (1L <<(targetNodeId - 1))) == 0))
             {
-              mcs =9;//global_max_mcs
+              mcs = 9;//global_max_mcs
             }
             else
             {                 
@@ -2464,9 +2464,12 @@ void l1c_prepare_tx_to_fpga()
         }
         g_pcch_tx_config_bak_en = TRUE;
         memcpy(&g_pcch_tx_config_bak, &pcch_tx_config, sizeof(pcch_tx_config_tlv_t));
-        // own id == 1, 1 is master node
-        if((l1c.node_id != 1) && (l1c.nodeid_n3 != l1c.node_id))
-            tx_adaptive_pwr_ctrl(l1c.nodeid_n3-1);
+        // Apply per-peer C-TPC before preparing FPGA for this TX target.
+        if ((l1c.nodeid_n3 > 0) && (l1c.nodeid_n3 <= MAX_NODE_NUM) && (l1c.nodeid_n3 != l1c.node_id)
+            && (DATA_SUBFRAME == l1c.subframe_datatype_n3)
+            && (PDU_BEACON != current_pdu_info->type) && (PDU_CONTROL != current_pdu_info->type)) {
+            tx_adaptive_pwr_ctrl(l1c.nodeid_n3 - 1);
+        }
         // check and set abs value if configured.
         tx_abs_pwr_set();
         //prepare fpga
@@ -2518,8 +2521,13 @@ void l1c_prepare_fbonly_to_fpga()
     g_pcch_tx_config_bak_en = TRUE;
     memcpy(&g_pcch_tx_config_bak, &pcch_tx_config, sizeof(pcch_tx_config_tlv_t));
 
-    if(l1c.node_id != 1)
+	//1.check and set_tx_pwr_ctrl_config_tlv
+
+
+    if ((l1c.singleNode_special_psch_nodeIdx < MAX_NODE_NUM)
+        && (DATA_SUBFRAME == l1c.subframe_datatype_n3)) {
         tx_adaptive_pwr_ctrl(l1c.singleNode_special_psch_nodeIdx);
+    }
     // check and set abs value if configured.
     tx_abs_pwr_set();
     //prepare fpga

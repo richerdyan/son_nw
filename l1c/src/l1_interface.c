@@ -49,7 +49,8 @@ ALIGN(64) node_sys_param_t node_config_tlv[] = {
    // { ENUM_TLV_INTF_DETECT_CONFIG,              16,       sizeof(intf_detect_cfg_tlv_t),           0,   0},
     { ENUM_TLV_INTF_DECISION,                       16,       sizeof(intf_get_intf_dec_tlv_t),           0,   0},
     { ENUM_TLV_TX_POWER_CTRL_CONFIG,          17,       sizeof(tx_power_ctrl_tlv_t),           0,   0},
-    { ENUM_TLV_LAST,                                     18,      0,      0,   0}
+    { ENUM_TLV_DSP_RESET_CONFIG,          18,       0,           0,   0},
+    { ENUM_TLV_LAST,                                     19,      0,      0,   0}
 // #else
 //    { ENUM_TLV_LAST,                                      14,      0,      0,   0}
 // #endif
@@ -230,6 +231,8 @@ int l1i_set_sys_param(node_tlv_type_t type, void* value, int flag)
         }
         break;
     }
+    case ENUM_TLV_DSP_RESET_CONFIG:
+        break;
     case ENUM_TLV_INTF_INIT_CONFIG:
     {
         intf_init_cfg_tlv_t* intf_init_config = (intf_init_cfg_tlv_t*)value;

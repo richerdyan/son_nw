@@ -40,6 +40,7 @@ u8  radioFrameOfUpdatePeriod;    //radioframe value of revised system clk updati
 #define REVISE_RATIO            0.9
 #define MAX_SUPERFRAME_ADJ      (1<<12)
 
+extern void nw_get_sf_schdl_infos_dyn(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_schdl_t* sf_schdl);
 /**
   ****************************************************************************************
   * @brief judge nodeID validation  

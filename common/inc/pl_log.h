@@ -202,6 +202,7 @@ void log_hash_proc(u8 level,u8 logSrc, u32 hashId,u8 paraCount,/*u8 formatParaCn
     if(!(X)) *((volatile u32 *)(0x2000000)) = 0x55aa55aa; \
 }
 
+void pl_logLevelInit();
 
 
 void pl_Log(const char* funcN, unsigned int line, unsigned char level, unsigned char logSrc, const char* fmt, ...);

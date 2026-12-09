@@ -77,6 +77,13 @@ const char* dspModuleId[DSP_MODULE_LAST] =
     "TESTMOD"
 };
 
+void pl_logLevelInit()
+{
+    //set initial log level
+    memset(logModuleCfg,INF,MODULE_MAX);
+    memset(dspLogModuleCfg,DSP_INF,DSP_MODULE_LAST);
+}
+
 #define PL_LOG_BUFFER_RSV_CNT   (200)
 static inline int printPoolBufferIsNotEmpty()
 {

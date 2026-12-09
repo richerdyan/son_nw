@@ -584,6 +584,27 @@ void nbrNodeOfflineRstCipher(u8 nodeId)
      *       The encry/decry list is not partitioned by nodeID, which results in the inability to 
      *       specifically clear the cipher list entries corresponding to an offline neighbor node.
      */
+
+	/* NOTE: has encryed mac sdu but never been sent to peer, sill could be sent again  after mac layer has reestablished with peer
+	 * so no need to delete the cached encryed sdu buffer.
+	 * TO the mac sdu that has been decryted, it should directly deliver to upper layer. */
+	
+    u8 j = 0,idx ;
+	if(nodeId == 0)
+		return;
+#ifdef WIN32
+	idx = getNodeIdx(nodeId);
+#else
+	idx = getNodeIdx(nodeId, __func__, __LINE__);
+#endif
+
+    for(j = 0; j < CIPHER_DATA_PRIORITY_LEVEL_MAX; j++)
+    {
+        rlsPayloadInCipherRingBuffer(&g_encryUmSduPendingList[idx][j]);
+        
+        rlsPayloadInCipherRingBuffer(&g_encryAmSduPendingList[idx][j]);
+
+    }
     return;
 }
 

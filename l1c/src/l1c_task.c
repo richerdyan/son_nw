@@ -44,9 +44,15 @@ static void* pl_malloc(u32 size)
 }
 
 #ifndef PC_TEST
+extern int glNwTaskInitFlag;
   _NO_INSTRUMENT_  
 static u32  send1msHeartbeatMsg(void)
 {
+    if (glNwTaskInitFlag != 1)
+    {
+        return 0;
+    }        
+    
     u32 status = 0;
     msg_head_struct_t msg = { 0 };
     msg.msgId = SUBFRAME_TIMING_HEARTBEAT;

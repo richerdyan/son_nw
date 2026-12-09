@@ -1457,7 +1457,8 @@ void nbrNodeOfflineRstTxMac(u8 nodeId)
 
     //Initial arq report info
     memset(&g_ArqRptCtrl.arqRptElem[index], 0, sizeof(arqRptCtrlElem_t));
-
+	//add by dengyiyun
+    memset(&g_arqInfoBackUp[index],0,sizeof(tArqFeedBackSduInfo));
     return;
 }
 
@@ -2994,7 +2995,7 @@ void fillAmHeader(u8 nextHopNodeId, tDataSduInfo* pSdu, u16 sduLen, SDU_SPLIT_ST
         getNWRouterInfo((u8)initSrcId, (u8)initDstNodeId, &routeHopMax, &routeHopRemains);
         pSdu->routeHopMax = routeHopMax;
         // here, data is about to transmitted, so remaining hops need to directly - 1.
-        pSdu->routeHopRemains = routeHopRemains - 1;
+        pSdu->routeHopRemains = routeHopRemains;
 
         // TBD need to check how to set rsv and macIdOptFlag
         //pSdu->macIdOptFlag = 0;
@@ -4893,11 +4894,6 @@ void   subframe_tx_indication_hdl(L1C_TX_SF_TX_IND_MSG_S* msg)
 	static u32 mac_total_lost_send = 0;
 #endif
 
-	if(msg->dataOff)
-	{
-	    return;
-	}
-
     initDynPduPackInfo(msg->ttcNxtSfBorder);
 
     g_txMacSduStatistics.ttiIndCnt++;
@@ -5387,6 +5383,12 @@ int addNewSduDataToSduPendingList(u8 dstNodeId, SDU_TYPE_E sduType, u8 dataType,
     {
         plLog(DBG, "tx sdu ring buff (dstNodeId %d sduType %d sduPriority %d head %d tail %d ) is full", 
             dstNodeId, sduType, sduDataPriority, pRxPendingList->head, pRxPendingList->tail); 
+#ifdef  DYN_SF_SCHDL
+					extern void updateMacTput(u16 payloadLen, u8 nextHopId, u8 sduPrioLevel);
+					u8 nextHopNodeId = getNextHopNodeId(dstNodeId);
+					plLog(INF,"CHECK: drop44 %d id %d\n",length,dstNodeId);
+					updateMacTput(length, nextHopNodeId,sduDataPriority);				                              
+#endif	            
         return -1;
     }
 
@@ -5483,6 +5485,11 @@ int addRelaySduDataToSduaPendingList(SDU_TYPE_E sduType, PDU_HEAD_S *pPduHead, U
         plLog(INF, "relay sduData isfull : headidx %d tailidx %d nextNodeId %d %d, relayDataPriority %d, drop sdu: isid %d idid %d isdn %d sn %d, len %d",
             pRxPendingList->head, pRxPendingList->tail, nextNodeId, nextNodeIdx, relayDataPriority,
             pPduHead->ucSourceNodeId, pPduHead->ucTarNodeId, pPduHead->usOrgSN, pPduHead->usPduSN, usSdulen);            
+#ifdef  DYN_SF_SCHDL	
+		extern void updateMacTput(u16 payloadLen, u8 nextHopId, u8 sduPrioLevel);
+		updateMacTput(usSdulen,nextNodeId, relayDataPriority);
+		plLog(INF,"CHECK: relay  drop 55 %d id %d \n",usSdulen,nextNodeId);
+#endif		
         return -1;
     }
    
@@ -5574,6 +5581,11 @@ int addEncrySduDataToSduPendingList(u8 dstNodeId, SDU_TYPE_E sduType, u8 sduData
     {
         plLog(DBG, "tx sdu ring buff (dstNodeId %d sduType %d sduPriority %d head %d tail %d ) is full", 
             dstNodeId, sduType, sduDataPriority, pRxPendingList->head, pRxPendingList->tail);    
+#ifdef  DYN_SF_SCHDL	
+		extern void updateMacTput(u16 payloadLen, u8 nextHopId, u8 sduPrioLevel);
+		updateMacTput(newSduInfo->payloadLen,nextHopNodeId,sduDataPriority);
+		plLog(INF,"CHECK: encry drop 66 %d  id %d \n",newSduInfo->payloadLen,nextHopNodeId);		
+#endif
         return -1;
     }
 
@@ -6548,6 +6560,7 @@ void fill_send_RES_REQ_SDU(macPduInfo_t* pMacPduInfo, u32* pRemainingLen, u8* pF
 	}
 	else
 	{
+	    node_res_calc_opti();
 		res_ctl.start_res_req = TRUE;   // MAC in slave side ,that should start res req process.
 	}
 	u8* ppmsgbody = NULL;
@@ -6699,6 +6712,7 @@ void resource_req_in_master_to_nw()
 	}	
     else
     {
+    	master_res_calc_opti();
     	res_ctl.start_res_req = TRUE;   //NW in master side should start res req process
     }	
 	status = osalBlockGetApi((void **)&ppmsgbody, MSG_BLOCK, sizeof(TX_NW_SF_REQ_MSG_S) , 0, __func__,__LINE__);
@@ -6900,5 +6914,38 @@ void harq_retx_pdu_req_hdl(L1C_MAC_RETX_PDU_DEMAND_MSG_S *msgbody)
 
 }
 
+void node_res_calc_opti(void)
+{
+	if(cached_sfs_num_p0_total>sfs_num_p0_total && sfs_num_p0_total>0)
+		sfs_num_p0_total = (cached_sfs_num_p0_total + sfs_num_p0_total)>>1;
+	if(cached_sfs_num_p1_total > sfs_num_p1_total && sfs_num_p1_total>0)
+		sfs_num_p1_total = (cached_sfs_num_p1_total + sfs_num_p1_total)>>1;
+	if(cached_sfs_num_p2_total > sfs_num_p2_total && sfs_num_p2_total >0)
+		sfs_num_p2_total = (cached_sfs_num_p2_total + sfs_num_p2_total)>>1;
+	plLog(INF,"slave res opti 0 %d :1 %d : 2:%d",sfs_num_p0_total,sfs_num_p1_total,sfs_num_p2_total);	
+}
+void master_res_calc_opti(void)
+{
+	u32 i= 0;
+	u8 m = 0;
+	for(i=0;i<NODE_CAPACITY;i++)
+	{
+		if(node_map & (1<<i))
+		{
+			if(cached_sfs_num_p0[i]>sfs_num_p0[i] && sfs_num_p0[i]>0)
+				sfs_num_p0[i] = (cached_sfs_num_p0[i] + sfs_num_p0[i])>>1 ;
+			if(cached_sfs_num_p1[i]>sfs_num_p1[i] && sfs_num_p1[i]>0)
+				sfs_num_p1[i] = (cached_sfs_num_p1[i] + sfs_num_p1[i])>>1 ;
+			if(cached_sfs_num_p2[i]>sfs_num_p2[i] && sfs_num_p2[i]>0)
+				sfs_num_p2[i] = (cached_sfs_num_p2[i] + sfs_num_p2[i])>>1 ;
+			plLog(INF,"master res opti index %d 0 %d :1 %d : 2:%d",i,sfs_num_p0[i],sfs_num_p1[i],sfs_num_p2[i]);
+			m++;
+		}
+		if(m==node_num)
+		{
+			break;
+		}
+	} 
+}
 #endif
 

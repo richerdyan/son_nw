@@ -60,6 +60,7 @@ typedef enum {
     //ENUM_TLV_INTF_DECISION,
     ENUM_TLV_INTF_DECISION,
     ENUM_TLV_TX_POWER_CTRL_CONFIG,
+    ENUM_TLV_DSP_RESET_CONFIG,   //18
 //#endif
     ENUM_TLV_LAST
 }node_tlv_type_t;
@@ -529,7 +530,8 @@ typedef struct {
     short              rxWinAdj;
     unsigned char  mcs_tb1;
     unsigned char  mcs_tb2;
-    unsigned char  rsv1[2];
+    unsigned char  agc;        // min AGC value across two RX antennas
+    unsigned char  rsv1;
 }rxind_meas_report_t;
 
 typedef enum {

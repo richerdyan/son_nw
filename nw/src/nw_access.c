@@ -46,6 +46,9 @@ extern "C" {
 #include   "intf_param_infos.h"
 #include   "intf_dec_handle.h"
 #include   "nw_sf_scheduler_dyn.h"
+#include   "l1c_sysctrl.h"
+#include   "mac_common.h"
+#include   "l1c_phyctrl.h"
 #undef  THIS_MODULE
 #define THIS_MODULE           MODULE_NW
 
@@ -67,6 +70,8 @@ u32 w_join_cnf_time_dura = JOIN_NW_DURA;
 u32 bea_mon_ticks = 0;  //to check the beacon alive counters
 u8 running_case_mark = 0;
 ra_st  nw_st = NW_INIT;
+bool has_join_network = FALSE;
+fault_handler_st f_handler_st = NW_NORMAL;
 tx_mac_buff_t pmsg_ctl_buff[TX_MAC_QUE_SIZE-1];
 
 u32 gulNvNodeBasicInfoLoadFlag = 0;
@@ -142,7 +147,9 @@ extern void setLogRefTimestamp(u32 clock_master);
     static OSAL_TIMER         select_father_tmr;
     static OSAL_TIMER         flash_mirror_mon_tmr;   
     //OSAL_TIMER         w_acc_timing_tmr;
+#ifdef PS_TEST    
     OSAL_TIMER         sim_msg_tmr;
+#endif
     u32 global1 = 0;
     u32 global2 = 0;
 
@@ -432,6 +439,7 @@ extern void setLogRefTimestamp(u32 clock_master);
 			plLog(INF,"coexist:decode msg3  0x%x timing 0x%x orgin %d ,timing %d",msgbody->fram_offset,msgbody->offset_in_frame ,coexist.fram_offset,coexist.offset_in_frame);			
 		}
 #endif
+		add_to_beacon_monitor_list((u8)msgbody->temp_id);
             
    }
 
@@ -481,6 +489,7 @@ extern void setLogRefTimestamp(u32 clock_master);
                 nw_st = NW_W_UPDATE_RECV_WIN_MSG2;
                 //to stop timer.
                 osalTimerDeactivatee(&w_join_nw_cnf_tmr);
+                add_to_beacon_monitor_list(fatherNode);				
             }
 #else
 			u8 i = 0;
@@ -576,6 +585,7 @@ extern void setLogRefTimestamp(u32 clock_master);
             extern  u8  join_cnf_count;
             search_count = 0;
             join_cnf_count = 0;
+            has_join_network = TRUE;
 #ifdef COEXIST_OPTI_EN
 			sync_with_root_clk();
 #endif
@@ -1016,19 +1026,23 @@ do \
     u8 search_count = 0;
     void nw_node_search_expire(void)
     {       
+#ifdef PC_TEST	
         u8 ownNodeId = get_own_node_id();
+#endif
         // static u8 toCnt = 0;
-        if (search_count++ < 5)
+        if (search_count++ < 10)
         {
-#if 1
+#ifdef PC_TEST
             if(   ((default_nw_type == NW_D2D) || (default_nw_type == NW_STAR)  || (default_nw_type == NW_MESH) || (default_nw_type == NW_MESH_D2D)) 
                && (ownNodeId != 1))
             {
                 search_count = 0;
             }
-            //at first, to stop already running timer related to node search process.
-            osalTimerDeactivatee(&w_join_nw_cnf_tmr);
-            osalTimerDeactivatee(&beacon_recv_tmr);
+#else
+            if (has_join_network == FALSE)
+                search_count = 0;
+#endif
+
             //and then start finding network
             if(nw_st == NW_W_BEACON)
             {
@@ -1050,17 +1064,17 @@ do \
             start_find_net(ALL_NODES_LOST);
             //start_find_net(NORMAL_RESET);
     #endif
-#endif
             return;
         }
         else
         {
+#ifdef PC_TEST  
             count = 0;
             centra_node_init();
             //TODO: report to upper laer.
             //current node create network by itself
-            #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC)
-            /*! Centra node initalizes dynamic or static sf scheduler table. */
+            #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC) 
+            /*! Centra node initalizes static sf scheduler table. */
             if((default_nw_type != NW_D2D) && (default_nw_type != NW_STAR))
             {
 #ifdef DYNAMIC_SF_ALLOC
@@ -1077,6 +1091,11 @@ do \
             create_network();
             calcNextMomentOfSysClkAdj(0);     //recalc next adjustment time
             //call the API to initialize the central node.
+#else
+extern void SoftwareReset(void);
+			plLog(INF, "start to reset module");
+			SoftwareReset();
+#endif
         }
     }
 
@@ -1126,9 +1145,13 @@ do \
             plLog(INF, "L1C NOT READY or still in node search\r\n");
             return NW_ERR;
         }
-        deactive_all_nw_timers();
+		osalTimerDeactivatee(&w_join_nw_cnf_tmr);
+		osalTimerDeactivatee(&beacon_recv_tmr);
         NW_L1C_NODE_SEARCH_START_MSG_S *msgbody =  TX_NULL;
         //send to nw update neighbor node ta to prsync info
+#ifdef COEXIST_OPTI_EN
+		coexist.beacon_trigger_start = FALSE;
+#endif        
         if(TX_SUCCESS == osalBlockGetApi((void**)&msgbody, MSG_BLOCK, sizeof(NW_L1C_NODE_SEARCH_START_MSG_S), 0, __func__, __LINE__))   
         {
             msgbody->nodeSearchType = NS_INIT_SEARCH; //set the initial search type. others
@@ -1144,7 +1167,18 @@ do \
             msgbody->cause = reason;
             ps_SendMsg(NW_TASK_ID, NW_L1C_NODE_SEARCH_START, test_switch? NW_TEST_TASK_ID : L1C_TASK_ID, (u32*)msgbody, sizeof(NW_L1C_NODE_SEARCH_START_MSG_S));
             nw_st = NW_START_NODE_DETECT;
+			unsigned int tmr_active = TX_FALSE;
+            if (TX_SUCCESS == osalTimerInfoGet(&node_search_tmr, NULL, &tmr_active, NULL, NULL, NULL))
+            {
+            	if(tmr_active == TX_FALSE)
+            	{
             NW_RUN_TIMER(node_search_tmr, node_search_w_time_dura);
+            	}
+            }
+            else
+            {
+            	NW_RUN_TIMER(node_search_tmr, node_search_w_time_dura);
+            }
             extern  u8  join_cnf_count;
             join_cnf_count = 0;
             return NW_OK;
@@ -1739,6 +1773,7 @@ do \
  		memset(&coexist,0,sizeof(coexist));
 		coexist.beacon_sent_count = -1;
 #endif
+        f_handler_st = NW_NORMAL;
         //nw_nvm_init();
     }
 
@@ -2201,7 +2236,9 @@ do \
         osalTimerDeactivatee(&w_join_nw_cnf_tmr);
         osalTimerDeactivatee(&node_search_tmr);
         osalTimerDeactivatee(&beacon_recv_tmr);
+#ifdef PS_TEST		
         osalTimerDeactivatee(&sim_msg_tmr);
+#endif
         osalTimerDeactivatee(&select_father_tmr);
         nw_st = NW_L1C_READY;
     }
@@ -2476,13 +2513,14 @@ extern u8 get_own_node_id(void);
 s8 get_sync_info_from_meas(void * meas)
 {
 	L1C_NW_MEASUREMENT_REPORT_S * ptr = (L1C_NW_MEASUREMENT_REPORT_S *)meas;
-	u8 local_id = get_own_node_id();
-	if ((ptr->sync_elem.type == 1) && (local_id ==2))
+	u8 local_id = get_own_node_id();	
+	if ((ptr->sync_elem.type == 1) && (local_id ==2) && (nw_st == NW_BE_RUNNING))
 	{
 		coexist.fram_offset = ptr->sync_elem.rootsfn;
 		coexist.offset_in_frame = ptr->sync_elem.roottiming;
-		coexist.beacon_trigger_start = TRUE;   //reset mark and update data in beacon message.
-		coexist.seq++;
+		coexist.beacon_trigger_start = 1;
+	    plLog(INF,"coexist: beacon tirgger nw_st %d",nw_st);
+		coexist.seq = (coexist.seq +1) & 0x1f;  //only take 5 bits 
 		return 0;
 	}
 	else
@@ -2494,6 +2532,216 @@ s8 get_sync_info_from_meas(void * meas)
 
 #endif
 
+void add_to_beacon_monitor_list(u8 id)
+{
+#ifndef ANTI_INTERFERE
+	unsigned int tmr_active = TX_FALSE;
+#endif
+	void * bea_mon = NULL;
+	bea_elem_t* elem = find_bea_info(id);
+	if (elem && elem->status == true)
+	{
+		if (++elem->update_count >= BEA_RECVS_COUNTS_PER_CYCLE)
+		{
+			u32 curr_ticks = osalTimeGet();
+			elem->life_cycle_abort = curr_ticks + BEACON_LIFECYCLE_DURA;
+			elem->update_count = 0;
+#ifdef ANTI_INTERFERE                   
+			//check the link to get the latest monitor duration.
+			//not to use timer mechanism to mointor nodes alive.
+			u32 new_dura = get_bea_mon_dura();
+			bea_mon_ticks = curr_ticks + new_dura;
+			return;
+#endif                  
+		}
+	}
+	else if (elem == NULL)
+	{
+		//to create bea monitor in lists
+		u32 status = osalBlockGetApi((void**)&bea_mon, SDU_BLOCK, sizeof(bea_mon_list), 0, __func__,__LINE__);
+		if ((TX_SUCCESS == status) && (TX_NULL != bea_mon))
+		{
+			plLog(INF, "create bea monitor in lists:%u",id);
+			INSERT_NEW_BEA_INFO(id, bea_mon);
+		}
+		else
+		{
+			plLog(FATAL, "osalByteGet msgBuffPool status:%u", status);
+		}
+	}
+	else
+	{
+		plLog(ERR, "NOT create node %d in monitor list",id);
+	};
+#ifndef ANTI_INTERFERE              
+	//check whether the beacon monitor timer is running or not,
+	// if it is not running ,then restart it.
+	if (TX_SUCCESS == osalTimerInfoGet(&bea_mon_tmr, NULL, &tmr_active, NULL, NULL, NULL))
+	{
+		if (TX_FALSE == tmr_active)
+		{
+			plLog(INF, "bea_mon_tmr not running\r\n");
+			u32 t = get_bea_mon_dura();
+			u32 s = TMR_MIN_TIME;
+			plLog(INF, "mon_tmr not running %d\r\n",t);
+			NW_RUN_TIMER(bea_mon_tmr, t < s ? s : t);
+		}
+	}
+#endif
+
+}
+
+//belowing function only for unit test
+void disable_bea_mon_tmr(void)
+{
+	osalTimerDeactivatee(&bea_mon_tmr);
+}
+
+void nw_rlf_clear(u32       id_lst)
+{
+    topo_t* topoPtr = get_topology();
+    u8  id = get_own_node_id();
+    localNodeInfos_t* lNodePtr = get_local_node_infos();
+    nNodefor1Hop_t* neigh = TX_NULL;
+    //u8 resetFlag = 0;
+
+    if(((id !=1) && (id_lst == 0)) || (default_nw_type == NW_D2D) || (default_nw_type == NW_MESH_D2D))
+    {
+        #ifdef ANTI_INTERFERE
+        nw_st = NW_IDLE;
+        #else
+        nw_st = NW_L1C_READY;
+        #endif
+
+        memset(&supFrameRecStru, 0, sizeof(supFrameRecStru_t));
+        osalSemPost(&tx_mac_buff_sem);
+        osalSemPost(&topo_sem);
+
+        lNodePtr->layer = 0;
+        lNodePtr->role = 0;
+        lNodePtr->fatherNodeId = 0;
+        lNodePtr->superFrame = 0;
+        lNodePtr->radioFrame = 0;
+        lNodePtr->subframe = 0;
+        lNodePtr->txTaAdj = 0;
+        lNodePtr->updateRefClkEn = 0;
+        lNodePtr->ctrlDataTxByte = 0;
+        lNodePtr->ctrlDataClear = 1;
+        lNodePtr->beaconRxSfIdx = 0;
+        lNodePtr->beaconTxSfIdx = 0;
+        memset(&lNodePtr->sfAssignMap[0][0], 0 ,sizeof(lNodePtr->sfAssignMap));
+
+        osalTimerDeactivatee(&bea_mon_tmr);
+        //resetFlag = 1;
+    }
+
+    osalTimerDeactivatee(&node_search_tmr);
+    osalTimerDeactivatee(&beacon_recv_tmr);
+    osalTimerDeactivatee(&w_join_nw_cnf_tmr);
+    osalTimerDeactivatee(&select_father_tmr);
+    
+    topoPtr->connectMap[id - 1] &= ~id_lst;
+    topoPtr->heartbeat &= ~id_lst;
+    get_neighbour_list()->nListFor1HopMap &= ~id_lst;
+    
+    
+if(id_lst)
+{
+        plLog(INF,"lost and clear %x\n", id_lst);
+
+        
+      for (u8 i = 0;i<= max_node_cnt; i++)
+      {
+            if ((id_lst >> i) & 0x01)
+          {
+                neigh = get_1_hop_neighbour_infos(i + 1);
+              memset(neigh, 0, sizeof(nNodefor1Hop_t));
+                neigh->heartBeatTim = 0xffff;
+
+               topoPtr->fatherNodeId[i] = 0;
+               topoPtr->role[i] = 0;
+               topoPtr->payloadLvl[i] = 0;
+               topoPtr->taBaseCentra[i] = 0;
+               topoPtr->connectMap[i] = 0;
+
+               memset(&topoPtr->topoEle[id-1][i], 0 , sizeof(topo_matrix_ele_t));
+               memset(&topoPtr->topoEle[i][0], 0, sizeof(topoPtr->topoEle[i]));
+
+               memset(&lNodePtr->dataSfDemand[i], 0 , sizeof(bandDemandInfos_t));
+               memset(&lNodePtr->harqRetxDemand[i], 0, sizeof(harqRetxDemand_t));
+               
+          }
+      }
+}
+
+    topoPtr->updateFlag = 1;
+    
+    #ifdef DYN_SF_SCHDL
+    nw_scheduler_init();
+    #endif
+
+}
+
+
+
+
+static u8 nw_link_reestablish_proc(u32 id_list)
+{
+    #ifdef ANTI_INTERFERE
+    u8  id = get_own_node_id();
+    if(    ((default_nw_type == NW_STAR) && (id > 1) && (id <=32))
+        || (default_nw_type == NW_D2D))
+    {
+        l1c_set_dsp_reset();
+    }
+    else
+    {
+        plLog(ERR, "Invalid nw type config: %d in RLR process\n",default_nw_type);
+        return 1;
+    }
+      
+    #else
+    
+    if((default_nw_type == NW_MESH_D2D) || (default_nw_type == NW_MESH))
+    {
+        nw_rlf_clear(id_list);
+        start_find_net(ALL_NODES_LOST);
+    }
+    else
+    {
+        plLog(ERR, "Invalid nw type config: %d \n",default_nw_type);
+        return 1;
+    }
+    #endif
+
+    return 0;
+}
+
+void nw_link_reestablish_handler(u32               node_list)
+{
+    u8 status = 0;
+    if(f_handler_st >= NW_FAULT_HANDLE_2)
+    {
+        plLog(ERR, "PS has already been in status: %d ! ",f_handler_st);
+        return;
+    }
+    
+    plLog(INF,"Start to ps fault handling, in Level 2, radio link reestablishment. \n");
+    
+    nw_rlf_clear(node_list);
+    mac_rlf_clear(node_list);
+    l1c_rlf_clear(node_list);
+
+    //to start radio link reestablish
+    status = nw_link_reestablish_proc(node_list);
+
+    if(status == 0)
+    {
+        f_handler_st = NW_FAULT_HANDLE_2;
+        plLog(INF,"Has finished dsp reset !");
+    }
+
+}
 #ifdef __cplusplus
 }
 #endif

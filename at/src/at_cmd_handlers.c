@@ -2847,6 +2847,8 @@ void AT_Handle_logpendctrl(char *pCmdStr, u32 *pNextState, tAT_Command_Action ac
 *  Description:
 *
 *****************************************************************************/
+extern u32 gul_fxErrorBitmapValue;
+extern int glSdWriteSpeedRate;
 void AT_Handle_exportSdLog(char *pCmdStr, u32 *pNextState, tAT_Command_Action action)
 {
 #ifndef WIN32
@@ -2897,6 +2899,8 @@ void AT_Handle_exportSdLog(char *pCmdStr, u32 *pNextState, tAT_Command_Action ac
         break;
 
     case AT_COMMAND_READ:
+        sprintf(text, "\r\nErrorBitMap:0x%lx,speedRate:%dKB/s\r\n",gul_fxErrorBitmapValue,glSdWriteSpeedRate);
+        AT_send_text(text, strlen(text));
         break;
 
     case AT_COMMAND_TEST:

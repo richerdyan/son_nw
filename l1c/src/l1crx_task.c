@@ -1527,14 +1527,24 @@ void stub_rxind_from_fpga()
 #endif //PC_TEST
 
 
-static inline u32 harqDbgTagDec(u8* payload){
+static inline u32 harqDbgTagDec(psch_data_head_t* p_header, u8* payload){
+    if (p_header == NULL || payload == NULL || p_header->special_psch_len < (32 + 2*64 + 24)){
+        return 0;
+    }
     u64* pHARQ   = (u64*)(payload+sizeof(u32));
     u8* pCtrlByte = payload+sizeof(u32)+2*sizeof(u64);
     BOOL hasCqiByte = ((*pHARQ) & L1_HARQ_CQI_MSK)>0;
     u8* pTagByte = hasCqiByte ? pCtrlByte + 1 : pCtrlByte;
-#if (L1_CTPC_EN || L1_OTPC_EN)
-    pTagByte++;  //skip tpc ctrl byte
+    u16 tagOffsetBits = (u16)(32 + 2*64 + (hasCqiByte ? 8 : 0));
+#if L1_CTPC_EN
+    if (l1c_ctpc_payload_has_feedback(p_header, payload, NULL)){
+        tagOffsetBits += 32;
+        pTagByte += 4;  // skip optional 4-byte TPC feedback
+    }
 #endif
+    if (p_header->special_psch_len < (tagOffsetBits + 24)){
+        return 0;
+    }
     u32 dbgTag = (0x000000FF & ((u32)(pTagByte[0]))) 
 		         | ((0x000000FF & ((u32)(pTagByte[1])))<<8) 
 		         | ((0x000000FF & ((u32)(pTagByte[2])))<<16);
@@ -1546,7 +1556,7 @@ static inline void harqDbgTagCheck(psch_data_head_t* p_header, u8* pSpecialPschP
     if(p_header->fn > 2 && p_header->fn < 10){ // 0,1,2 for broadcasting information. do not use any of those for tpc func
         u8 schedRxSubFr = (l1c.subframe + 5) % 10;
         u8 peerIdx = g_rxSourceNode[schedRxSubFr].node_index;
-        u32 tag = harqDbgTagDec(pSpecialPschPayload);
+        u32 tag = harqDbgTagDec(p_header, pSpecialPschPayload);
         plLog(INF, "Rx harqDbgTag %d peerIdx %d subFr %d", tag, peerIdx, p_header->fn);
     }
 }
@@ -1618,6 +1628,9 @@ BOOL updateHarqInfoByFeedBack(Harq_tx_info* harq_info, u8 acknack, u8 idx)
     u16 currentXsfn = (((l1c.superframe & 0x7) << 5) + l1c.frame) * 10 + l1c.subframe;
     u16 rttTimer = 0;
     hqFbRptSum_t* pSum = &g_hqFbRptSum;
+    u8 tx_num_before = harq_info->tx_num;
+    u8 rv_before = harq_info->rv_index;
+    u8 next_op_before = harq_info->next_operation;
     rttTimer = ((currentXsfn >= harq_info->lastTxXfn) ? 
                         (currentXsfn - harq_info->lastTxXfn) :
                         (MAX_XFN_COUNT_FOR_HARQ + currentXsfn - harq_info->lastTxXfn));
@@ -1730,6 +1743,10 @@ BOOL updateHarqInfoByFeedBack(Harq_tx_info* harq_info, u8 acknack, u8 idx)
             plLog(ERR, "acknack:%u\r\n",acknack);
             break;
     }    
+    plLog(DBG, "HARQ_FB_DECISION harqId:%u acknack:%u tx_num:%u rv:%u nextOp:%u tx_num_after:%u rv_after:%u nextOp_after:%u needRetx:%u",
+        idx, acknack, tx_num_before, rv_before, next_op_before,
+        harq_info->tx_num, harq_info->rv_index,
+        harq_info->next_operation, needretx);
     return needretx;
 }
 
@@ -1874,6 +1891,10 @@ u8 updateHarqTableByFeedBack(u8 index, u64* harqMask) //index is nodeid-1
 #endif
             rshPos = i - isExt * halfRng;
             harqfb = (harqMask[isExt] >>(rshPos<<1)) & 0x03;
+            plLog(DBG, "HARQ_FB_APPLY nodeIdx:%u harqId:%u fbVal:%u fbWord:%llx tx_num:%u rv:%u nextOp:%u txLocked:%u retxBefore:%u",
+                index, i, harqfb, harqMask[isExt], harq_info->tx_num,
+                harq_info->rv_index, harq_info->next_operation,
+                harq_info->txLocked, reTxPduNum);
 #if DISABLE_PTINT_HQ_FB_SUM
             plLog(DBG, "inuse harqid:%u nextopt:%u, feedback %x for node:%u+1\r\n",
                 i,harq_info->next_operation,harqfb, index);
@@ -1937,6 +1958,9 @@ void decode_feedback_and_update_harq_process(u8* pPayloadSpecialPsch)
         u8 numFbOff = popcountU32(nodebitmap &  mskFb);
         // 2 64-bit words for 1 node feedback information.
         memcpy((void*)ptmptable, ptmp + numFbOff*sizeof(u64)*2, sizeof(u64)*2);
+        plLog(DBG, "HARQ_FB_DECODE nodeBitmap:0x%x fbSourceNode:%u localNode:%u localBitIdx:%u hit:%u numFbTot:%u numFbOff:%u fb0:%llx fb1:%llx",
+            nodebitmap, fbSourceNodeIndex, l1c.node_id, index, 1,
+            numFbTot, numFbOff, ptmptable[0], ptmptable[1]);
 
         if(numFbTot > 1){
             plLog(DBG, "MultiFbHit nodemap %x ptmpadr %x numFbTot %u numFbOff %u tmpharqtable:0x%llx 0x%llx",
@@ -1954,6 +1978,9 @@ void decode_feedback_and_update_harq_process(u8* pPayloadSpecialPsch)
     }
     else
     {
+        plLog(DBG, "HARQ_FB_DECODE nodeBitmap:0x%x fbSourceNode:%u localNode:%u localBitIdx:%u hit:%u numFbTot:%u numFbOff:%u fb0:%llx fb1:%llx",
+            nodebitmap, fbSourceNodeIndex, l1c.node_id, index, 0,
+            popcountU32(nodebitmap), 0, ptmptable[0], ptmptable[1]);
         plLog(DBG, "FbBitMapNotHit bitmap:%x,index:%u", nodebitmap,index);
     }
     // todo decode CQI
@@ -1988,6 +2015,9 @@ void update_harq_process_dtx()
     //fb source is data target
     u8 fbSourceNodeIndex = g_rxSourceNode[(l1c.subframe + 5) % 10].node_index;
     u64 ptmptable[] = {0x3FFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF};
+    plLog(WARN, "HARQ_FB_DTX_PATH fbSourceNode:%u sfn:%u.%u special_valid:%u special_crc:%u",
+        fbSourceNodeIndex, l1c.frame, l1c.subframe,
+        g_pschCtl.special_psch_valid, g_pschCtl.special_psch_crc);
 
     //handle harq feedback and update harq shared buffer
     retxPduNum = updateHarqTableByFeedBack(fbSourceNodeIndex, ptmptable);
@@ -2039,6 +2069,10 @@ void l1c_rxctrl_specialpsch_hdl(psch_data_head_t* p_header, u8* p_payload)
                 p_header->tb1_off, p_header->tb1_len, 
                 p_header->tb2_off, p_header->tb2_len,
                 p_payload, nodeBitmap, fbDbg[0],fbDbg[1],fbDbg[2],fbDbg[3]);
+            plLog(DBG, "HARQ_FB_RX_SPECIAL sfn:%u.%u offset:%u len:%u special_crc:%u nodeBitmap:0x%x fb0:%llx fb1:%llx",
+                p_header->sfn, p_header->fn, p_header->special_psch_offset,
+                p_header->special_psch_len, g_pschCtl.special_psch_crc,
+                nodeBitmap, fbDbg[0], fbDbg[1]);
             
             decode_feedback_and_update_harq_process(pSpecialPschPayload);
 #if L1_CTPC_EN
@@ -2257,10 +2291,14 @@ void update_harq_feedback_ext(u8 index, u8 crc, u8 harqId)
     // mark node has new feed back received
     g_harqFeedback.new_fb_mask |= (u32) (1<< index);
     u64 mask = ((u64)0x3 << (lshPos<<1)); //0b11 << (harqId*2)
+    u64 fb_before = g_harqFeedback.fb[2*index + isExt];
     // first clear harq bit
     g_harqFeedback.fb[2*index + isExt] &= (~mask);
     // then set harq feedback table
     g_harqFeedback.fb[2*index + isExt] |= ((u64)crc <<(lshPos << 1)); // 2bit crc << (harqId*2)
+    plLog(DBG, "HARQ_FB_UPDATE nodeIdx:%u crc:%u harqId:%u isExt:%u lshPos:%u fb_before:%llx fb_after:%llx new_fb_mask:0x%x",
+        index, crc, harqId, isExt, lshPos, fb_before,
+        g_harqFeedback.fb[2*index + isExt], g_harqFeedback.new_fb_mask);
     return;
 }
 
@@ -2280,6 +2318,12 @@ void fill_harq_feedback_table()
     }
     
     u8 index = g_rxSourceNode[preschSf].node_index;
+    plLog(DBG, "HARQ_FB_GEN preSf:%u nodeIdx:%u harqCtl:%u tb1_valid:%u tb1_crc:%u tb2_valid:%u tb2_crc:%u isDataSf:%u isRx:%u new_fb_mask:0x%x",
+        preschSf, index, harqIdPschCtl,
+        g_pschCtl.tb1_valid, g_pschCtl.tb1_crc,
+        g_pschCtl.tb2_valid, g_pschCtl.tb2_crc,
+        g_rxSourceNode[preschSf].isDataSf, g_rxSourceNode[preschSf].isRx,
+        g_harqFeedback.new_fb_mask);
 
     if (INVALID_HARQ_ID != harqIdPschCtl) //get a valid harq is from reg
     {

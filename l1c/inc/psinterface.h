@@ -473,6 +473,7 @@ typedef struct
     short               rsrp1;//Q(16.2)    
     short               rssi0;//Q(16.2)    
     short               rssi1;//Q(16.2)
+    u8                  agc; // min AGC value across two RX antennas
 }channel_quality_detail;
 
 typedef struct

@@ -1,14 +1,20 @@
-/**************************************************************************
-/*                                                                        */
-/*       Copyright (c) Inspur. All rights reserved.                       */
-/*                                                                        */
-/**************************************************************************/
+/**
+ ****************************************************************************************
+ *
+ * @file nw_resource_grant.h
+ *
+ * @brief  Definitions of function used to grant data resource.
+ *
+ * Copyright (C) inspur. 2024
+ *
+ ****************************************************************************************
+ */
 
 #ifndef _NW_RESOURCE_GRANT_H_
 #define _NW_RESOURCE_GRANT_H_
 
 /*
- * INCLUDE FILES
+ * include header file
  ****************************************************************************************
  */
 
@@ -24,6 +30,7 @@ extern "C" {
 #define MAX_RESOURCE_UNIT_NUM      (32)
 #define MAX_REQMSGELEM_NUM         (6)
 #define NW_RG_ALLOC_PERIOD_FRAMES  (8)    /* resource allocation period in radio frames */
+#define NW_MESH_SF0_NUM            (1)    /*NW_MESH sf0Num */
 
 //structure of Frame inforamtion
 typedef struct
@@ -192,4 +199,5 @@ void nw_resource_grant_update_link_infos(void);
 }
 #endif 
 
-#endif /* _NW_RESOURCE_GRANT_H_ */
+#endif
+

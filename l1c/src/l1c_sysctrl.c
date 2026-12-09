@@ -593,6 +593,9 @@ void l1_dsp_rx_dma_end(u32* data, u32 bytes)
                     bitmap->harq_ack_lost = 1;
                     break;
 #ifdef ANTI_INTERFERE
+                case ENUM_IND_RESET_READY_INDICATION:
+                    bitmap->dsp_reset_ready = 1;
+                    break;
                 case ENUM_IND_INTF_DECISION_FEEDBACK:
                     pl_memcpy(get_l1_param()->curr_intf_decision_feedback, sub_msg_body_ptr, sizeof(rxind_intf_decision_feedback_t)); 
                     bitmap->intf_decision_fb = 1;

@@ -1402,9 +1402,9 @@ void decode_coexist_IE_and_conf(u8* decode)
 	beacon_segment8_stru* seg8 = (beacon_segment8_stru*)decode;
 
 	u8 myNodeId = get_own_node_id();
-	plLog(INF, "coexist:decod %d %d %d %d %d %d:%d seq:%d",coexist.beacon_sent_count,coexist.beacon_trigger_start,
+	plLog(INF, "coexist:decod %d %d %d %d %d %d:%d seq:%d peer seq:%d v:%d",coexist.beacon_sent_count,coexist.beacon_trigger_start,
 		coexist.master_slave_synced,coexist.master_synced_slave_start,coexist.master_sync_root_start,coexist.fram_offset,
-		coexist.offset_in_frame,coexist.seq);
+		coexist.offset_in_frame,coexist.seq,seg8->seq,seg8->valid);
 
 	if(myNodeId ==1)
 	{
@@ -1431,9 +1431,17 @@ void decode_coexist_IE_and_conf(u8* decode)
 		if(seg8->valid==1 && coexist.master_synced_slave_start==FALSE
 			&& coexist.beacon_trigger_start == TRUE && (coexist.seq == seg8->seq))
 		{
-			sync_with_root_clk();
-			coexist.beacon_trigger_start = FALSE;
-			coexist.master_synced_slave_start=TRUE;
+			if((coexist.fram_offset == s6_to_s8(seg8->frame_offset))
+				&& (coexist.offset_in_frame == s20_to_s32(seg8->offset_in_frame)))
+			{
+				sync_with_root_clk();
+				coexist.beacon_trigger_start = FALSE;
+				coexist.master_synced_slave_start=TRUE;
+			}
+			else
+			{
+				plLog(ERR,"coexist: mismatch offset");
+			}
 			return;
 		}
 		else if (coexist.master_slave_synced == FALSE)
@@ -1460,15 +1468,18 @@ void encode_coexist_IE_and_conf(u8* encode)
 	beacon_segment8_stru* seg8 = (beacon_segment8_stru*)encode;
 	if(nodeId ==2)
 	{
-		seg8->valid =1;
-    	seg8->frame_offset = s8_to_s6(coexist.fram_offset);
-		seg8->offset_in_frame = s32_to_s20(coexist.offset_in_frame);
-		seg8->seq = coexist.seq;
-
+		seg8->valid = coexist.beacon_trigger_start ? 1:0;
+		if(seg8->valid)
+		{
+    		seg8->frame_offset = s8_to_s6(coexist.fram_offset);
+			seg8->offset_in_frame = s32_to_s20(coexist.offset_in_frame);
+			seg8->seq = coexist.seq;
+		}
 	}
-	else if(nodeId ==1 && coexist.beacon_sent_count>=0)
+	else if(nodeId ==1)
 	{
-		if(coexist.beacon_sent_count<MAX_BEACON_COEXIST_IND_RETRIES)
+		if((coexist.beacon_sent_count<MAX_BEACON_COEXIST_IND_RETRIES)
+			&& (coexist.beacon_sent_count >=0))
 		{
 			seg8->valid =1;
 	    	seg8->frame_offset = s8_to_s6(coexist.fram_offset);
@@ -1488,6 +1499,7 @@ void encode_coexist_IE_and_conf(u8* encode)
 	}
 	else
 	{
+		seg8->valid = 0;
 		plLog(ERR,"coexist: encode not done\n");
 	}
 

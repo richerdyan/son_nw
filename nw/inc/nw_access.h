@@ -28,6 +28,15 @@
 #define MAX_JOIN_CNF_MSG_RETRIES (4)
 #define MAX_BEACON_COEXIST_IND_RETRIES (4)
 #endif
+
+typedef enum 
+{
+    NW_NORMAL = 0x00,
+    NW_FAULT_HANDLE_1,       // module handle lvl 1
+    NW_FAULT_HANDLE_2,       // in radio link reestablishment
+    NW_FAULT_HANDLE_3,       //system soft reset
+    NW_FAULT_HANDLE_4,       //hard reset
+}fault_handler_st;
 // state machine definition.
 typedef enum ra_st
 {
@@ -526,6 +535,7 @@ void FLASH_MIRROR_DATA_UPDATE(u8* dest,u8* src,u32 len);
 /// <returns>u32  current PS status</returns>	 
 u32 get_ps_status(void);
 
+void add_to_beacon_monitor_list(u8 id);
 #ifdef ANTI_INTERFERE
 	void beacon_lost(u32 curr_time);
     void create_network_after_intfdect(void);

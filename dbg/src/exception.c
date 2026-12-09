@@ -459,7 +459,7 @@ void analyze_current_stack(uint32_t sp,uint32_t fp,TX_THREAD *tx_ptr,fun_call_tr
             fp = old_fp;
         }
 
-        if (pstFunCallTrace->count > 0) 
+        if (pstFunCallTrace && pstFunCallTrace->count > 0) 
         {
             return;
         }

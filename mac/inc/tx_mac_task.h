@@ -205,6 +205,8 @@ BOOL is_sending_res_req_chance(u8 target_frame);
 
 void harq_retx_pdu_req_hdl(L1C_MAC_RETX_PDU_DEMAND_MSG_S *msgbody);
 
+void node_res_calc_opti(void);
+void master_res_calc_opti(void);
 
 #endif
 #define TXMAC_ASSERT  assert

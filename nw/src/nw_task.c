@@ -89,6 +89,7 @@ void join_in_nw_succ()
     
 }
 
+int glNwTaskInitFlag = 0;
   _NO_INSTRUMENT_  
 void nwTaskEntry(ul32 taskInPara)
 {
@@ -141,6 +142,9 @@ void nwTaskEntry(ul32 taskInPara)
 #ifdef PS_TEST
     extern s8 test_sf_conf;
 #endif
+
+    glNwTaskInitFlag = 1;
+
     /* nwtask */
     while (1)
     {

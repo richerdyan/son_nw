@@ -790,5 +790,6 @@ void reSegSduReassembleTimeoutCheck(void);
 void freeReSegSduItem(reSegSduItem_t *item);
 reSegSduItem_t *reSegSduReassembleData(tDataSduHeader *pHeader, u8 *pData, u32 dataLen, BOOL isUm);
 
+void mac_rlf_clear(u32 node_list);
 
 #endif

@@ -90,6 +90,11 @@ l1c_phyctrl_t   l1c_phyctrl = {0};
 s16 g_tpcNodeCapSnr = 0;
 l1cTxPwrCtrl_t g_l1cTxPwrCtrl;
 l1cTpcManage_t g_l1cTpcMan;
+#if L1_CTPC_EN
+/* RX-side guard state is private so public TPC structures stay unchanged. */
+static u64 g_ctpcLastAcceptedTick[MAX_NODE_NUM] = {0};
+static BOOL g_ctpcLastAcceptedValid[MAX_NODE_NUM] = {0};
+#endif
 
 l1_mcs_statistic_t       g_l1_mcs_statistic_api[MAX_NODE_NUM] = {0};
 l1_mcs_statistic_t       g_l1_mcs_statistic_internal[MAX_NODE_NUM] = {0};
@@ -267,7 +272,411 @@ static void inline updateRxMcsStat(u8 nodeIdx,u8 idx, u8 mcs){
 }
 
 #if L1_CTPC_EN
-// tx side for ctpc
+#define CTPC_S8_MIN_Q2     (-128 * 4)
+#define CTPC_S8_MAX_Q2     (127 * 4)
+#define CTPC_SNR_MIN_Q2    (0)
+#define CTPC_SNR_MAX_Q2    (50 * 4)
+
+static s8 inline q2ToDb(s16 value)
+{
+    return (s8)((value >= 0) ? ((value + 2) >> 2) : -(((-value) + 2) >> 2));
+}
+
+static s8 inline clampS8(s16 value, s8 minVal, s8 maxVal)
+{
+    if (value < minVal)
+        return minVal;
+    if (value > maxVal)
+        return maxVal;
+    return (s8)value;
+}
+
+static s16 inline maxS16(s16 a, s16 b)
+{
+    return (a > b) ? a : b;
+}
+
+static BOOL inline tpcFeedbackValueValid(const l1c_tpc_feedback_t* pFeedback)
+{
+    if (pFeedback == NULL)
+        return FALSE;
+
+    if (pFeedback->rssi_dbm == 2 && pFeedback->snr_db == 3
+        && pFeedback->rsrp_dbm == 4 && pFeedback->agc == 5){
+        plLog(WARN, "Drop filler C-TPC fb rssi:%d snr:%d rsrp:%d agc:%u",
+            pFeedback->rssi_dbm, pFeedback->snr_db, pFeedback->rsrp_dbm, pFeedback->agc);
+        return FALSE;
+    }
+
+    /* RSSI/RSRP are already s8 on the wire; only semantic limits are checked here. */
+    if (pFeedback->rssi_dbm > 0
+        || pFeedback->snr_db < 0 || pFeedback->snr_db > 50){
+        plLog(WARN, "Drop invalid C-TPC fb rssi:%d snr:%d rsrp:%d agc:%u",
+            pFeedback->rssi_dbm, pFeedback->snr_db, pFeedback->rsrp_dbm, pFeedback->agc);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+static BOOL inline tpcPeriodSupported(u16 periodMs)
+{
+    return (periodMs == 40 || periodMs == 80 || periodMs == 120
+        || periodMs == 160 || periodMs == 240 || periodMs == 320);
+}
+
+static void inline resetTpcCfg()
+{
+    l1c_tpc_cfg_t* pCfg = &g_l1cTpcMan.tpcCfg;
+    pCfg->enable = TRUE;
+    pCfg->targetSnrDb = 26;
+    pCfg->rxNoSaturationMaxDbm = -30;
+    pCfg->rssiLimitDbm = -31;
+    pCfg->maxStepDb = 3;
+    pCfg->deadbandDb = 1;
+    pCfg->periodMs = 120;
+    pCfg->dynamicGainQ8 = 256;
+}
+
+static void inline initTpcCfgIfNeeded()
+{
+    if (!tpcPeriodSupported(g_l1cTpcMan.tpcCfg.periodMs)
+        || g_l1cTpcMan.tpcCfg.maxStepDb == 0
+        || g_l1cTpcMan.tpcCfg.deadbandDb > g_l1cTpcMan.tpcCfg.maxStepDb
+        || g_l1cTpcMan.tpcCfg.dynamicGainQ8 == 0){
+        resetTpcCfg();
+    }
+}
+
+BOOL l1c_set_tpc_cfg(const l1c_tpc_cfg_t* pCfg)
+{
+    if (pCfg == NULL)
+        return FALSE;
+    if (!tpcPeriodSupported(pCfg->periodMs)){
+        plLog(WARN, "Invalid C-TPC period %u", pCfg->periodMs);
+        return FALSE;
+    }
+    if (pCfg->targetSnrDb < 0 || pCfg->targetSnrDb > 50
+        || pCfg->rssiLimitDbm < -120 || pCfg->rssiLimitDbm > 0
+        || pCfg->maxStepDb == 0 || pCfg->maxStepDb > 3
+        || pCfg->deadbandDb > pCfg->maxStepDb
+        || pCfg->dynamicGainQ8 == 0 || pCfg->dynamicGainQ8 > 32767){
+        plLog(WARN, "Invalid C-TPC cfg en:%u snr:%d rssiLimit:%d step:%u deadband:%u gain:%u",
+            pCfg->enable, pCfg->targetSnrDb, pCfg->rssiLimitDbm,
+            pCfg->maxStepDb, pCfg->deadbandDb, pCfg->dynamicGainQ8);
+        return FALSE;
+    }
+
+    g_l1cTpcMan.tpcCfg = *pCfg;
+    return TRUE;
+}
+
+static BOOL inline tpcMeasTickFresh(u64 measTick)
+{
+    u64 now = g_l1cTpcMan.tpcUlDlSyncTick;
+
+    if (now == L1_INVALID_U64 || measTick == L1_INVALID_U64 || measTick > now)
+        return FALSE;
+    return ((now - measTick) <= g_l1cTpcMan.tpcCfg.periodMs);
+}
+
+static BOOL inline tpcFeedbackPeriodDue(u8 idx)
+{
+    l1cTpcFeedbackState_t* pState = &g_l1cTpcMan.tpcFeedback[idx];
+
+    if (!g_l1cTpcMan.tpcCfg.enable || g_l1cTpcMan.tpcUlDlSyncTick == L1_INVALID_U64)
+        return FALSE;
+    if (pState->lastFeedbackTick == L1_INVALID_U64)
+        return TRUE;
+    return (g_l1cTpcMan.tpcUlDlSyncTick > (pState->lastFeedbackTick + g_l1cTpcMan.tpcCfg.periodMs));
+}
+
+static BOOL inline buildTpcFeedback(u8 idx, l1c_tpc_feedback_t* pFeedback)
+{
+    channel_quality_detail* pMeas = NULL;
+    s16 rssiQ2 = 0;
+    s16 snrQ2 = 0;
+    s16 rsrpQ2 = 0;
+    const char* invalidReason = NULL;
+
+    if (idx >= MAX_NODE_NUM || pFeedback == NULL)
+        return FALSE;
+
+    pMeas = &g_meas_report_table[idx];
+    if (!pMeas->itemBitmap.snr || !pMeas->itemBitmap.rsrp || !pMeas->itemBitmap.rssi)
+        return FALSE;
+    if (!tpcMeasTickFresh(g_l1cTpcMan.tpcFeedback[idx].lastSnrMeasTick)
+        || !tpcMeasTickFresh(g_l1cTpcMan.tpcFeedback[idx].lastRssiMeasTick)
+        || !tpcMeasTickFresh(g_l1cTpcMan.tpcFeedback[idx].lastRsrpMeasTick))
+        return FALSE;
+
+    rssiQ2 = maxS16(pMeas->rssi0, pMeas->rssi1);
+    snrQ2 = maxS16(pMeas->snr0, pMeas->snr1);
+    rsrpQ2 = maxS16(pMeas->rsrp0, pMeas->rsrp1);
+
+    if (snrQ2 < CTPC_SNR_MIN_Q2)
+        invalidReason = "snr_low";
+    else if (snrQ2 > CTPC_SNR_MAX_Q2)
+        invalidReason = "snr_high";
+    else if (rssiQ2 > 0)
+        invalidReason = "rssi_high";
+    else if (rssiQ2 < CTPC_S8_MIN_Q2)
+        invalidReason = "rssi_unencodable";
+    else if (rsrpQ2 < CTPC_S8_MIN_Q2 || rsrpQ2 > CTPC_S8_MAX_Q2)
+        invalidReason = "rsrp_unencodable";
+
+    if (invalidReason != NULL){
+        plLog(WARN, "cTpcMeasDrop node:%u rssiQ2:%d snrQ2:%d rsrpQ2:%d agc:%u reason:%s",
+            idx + 1, rssiQ2, snrQ2, rsrpQ2, pMeas->agc, invalidReason);
+        return FALSE;
+    }
+
+    pFeedback->rssi_dbm = q2ToDb(rssiQ2);
+    pFeedback->snr_db = q2ToDb(snrQ2);
+    pFeedback->rsrp_dbm = q2ToDb(rsrpQ2);
+    // DSP reports the minimum AGC value across the two RX antennas.
+    pFeedback->agc = pMeas->agc;
+
+    return TRUE;
+}
+
+static void inline commitTpcFeedback(u8 idx, const l1c_tpc_feedback_t* pFeedback)
+{
+    if (idx >= MAX_NODE_NUM || pFeedback == NULL)
+        return;
+
+    g_l1cTpcMan.tpcFeedback[idx].lastFeedbackTick = g_l1cTpcMan.tpcUlDlSyncTick;
+    g_l1cTpcMan.tpcFeedback[idx].lastFeedback = *pFeedback;
+    g_l1cTpcMan.tpcFeedback[idx].valid = TRUE;
+}
+
+static BOOL inline prepareTpcFeedbackForPack(u8 idx, l1c_tpc_feedback_t* pFeedback, s16* pDeltaSnr, const char** pReason)
+{
+    s16 deltaSnr = 0;
+
+    if (pReason != NULL)
+        *pReason = "ok";
+    if (idx >= MAX_NODE_NUM || pFeedback == NULL){
+        if (pReason != NULL)
+            *pReason = "invalid_node";
+        return FALSE;
+    }
+
+    if (!tpcFeedbackPeriodDue(idx)){
+        if (pReason != NULL)
+            *pReason = "not_due";
+        return FALSE;
+    }
+    if (!buildTpcFeedback(idx, pFeedback)){
+        if (pReason != NULL)
+            *pReason = "stale_meas";
+        return FALSE;
+    }
+    deltaSnr = (s16)g_l1cTpcMan.tpcCfg.targetSnrDb - (s16)pFeedback->snr_db;
+
+    if (pDeltaSnr != NULL)
+        *pDeltaSnr = deltaSnr;
+    return TRUE;
+}
+
+static BOOL inline shouldAppendTpcFeedback(u8 idx, u16 baseSize, const l1c_tpc_feedback_t* pFeedback,
+    s16 deltaSnr, u8* pBaseRb, u8* pAppendRb, const char** pReason)
+{
+    u16 appendSize = (u16)(baseSize + (sizeof(l1c_tpc_feedback_t) << 3));
+    u8 baseRb = 0;
+    u8 appendRb = 0;
+    u8 oldMcs = l1c.mcs[0];
+
+    if (pReason != NULL)
+        *pReason = "ok";
+    if (idx >= MAX_NODE_NUM || pFeedback == NULL){
+        if (pReason != NULL)
+            *pReason = "invalid_node";
+        return FALSE;
+    }
+    if (g_l1cTxPwrCtrl.txPwrFixMode == e_TX_PWR_VAL_FIXED){
+        if (pReason != NULL)
+            *pReason = "fixpower";
+        return FALSE;
+    }
+
+    baseRb = getSpecialPschRbNum(baseSize, l1c.subframe_structure_n4);
+    appendRb = getSpecialPschRbNum(appendSize, l1c.subframe_structure_n4);
+    l1c.mcs[0] = oldMcs;
+    if (pBaseRb != NULL)
+        *pBaseRb = baseRb;
+    if (pAppendRb != NULL)
+        *pAppendRb = appendRb;
+
+    (void)baseRb;
+    (void)appendRb;
+    (void)deltaSnr;
+    return TRUE;
+}
+
+static u16 inline getTpcFeedbackOffsetBits(u8* payload)
+{
+    u64* pHARQ = (u64*)(payload + sizeof(u32));
+    BOOL hasCqiByte = ((*pHARQ) & L1_HARQ_CQI_MSK)>0;
+    return (u16)(32 + 2*64 + (hasCqiByte ? 8 : 0));
+}
+
+static u16 inline getSpecialPschLenBits(u16 specialPschLen)
+{
+    if (specialPschLen >= (32 + 2*64))
+        return specialPschLen;
+    if (specialPschLen <= 2)
+        return 0;
+    return (u16)((specialPschLen - 2) << 3);
+}
+
+BOOL l1c_ctpc_payload_has_feedback(psch_data_head_t* p_header, u8* payload, u16* offsetBits)
+{
+    u16 feedbackOffsetBits = 0;
+    u16 feedbackEndBits = 0;
+    u16 specialPschLenBits = 0;
+    u32 nodeBitmap = 0;
+
+    if (p_header == NULL || payload == NULL)
+        return FALSE;
+    specialPschLenBits = getSpecialPschLenBits(p_header->special_psch_len);
+    if (specialPschLenBits < (32 + 2*64))
+        return FALSE;
+    pl_memcpy(&nodeBitmap, payload, sizeof(u32));
+    if (popcountU32(nodeBitmap) != 1)
+        return FALSE;
+
+    feedbackOffsetBits = getTpcFeedbackOffsetBits(payload);
+    feedbackEndBits = feedbackOffsetBits + (u16)(sizeof(l1c_tpc_feedback_t) << 3);
+    plLog(INF, "cTpcFbChk len:%u lenBits:%u off:%u end:%u nodeBitmap:0x%x",
+        p_header->special_psch_len, specialPschLenBits, feedbackOffsetBits, feedbackEndBits, nodeBitmap);
+#if HARQ_FB_DBG_TAG
+    if ((specialPschLenBits != feedbackEndBits)
+        && (specialPschLenBits != (feedbackEndBits + 24)))
+        return FALSE;
+#else
+    if (specialPschLenBits != feedbackEndBits)
+        return FALSE;
+#endif
+
+    if (offsetBits != NULL)
+        *offsetBits = feedbackOffsetBits;
+    return TRUE;
+}
+
+static BOOL inline decodeTpcFeedback(psch_data_head_t* p_header, u8* payload, l1c_tpc_feedback_t* pFeedback)
+{
+    u16 offsetBits = 0;
+    u8* pTpcByte = NULL;
+
+    if (!l1c_ctpc_payload_has_feedback(p_header, payload, &offsetBits))
+        return FALSE;
+
+    pTpcByte = payload + (offsetBits >> 3);
+    pl_memcpy(pFeedback, pTpcByte, sizeof(l1c_tpc_feedback_t));
+    return TRUE;
+}
+
+static BOOL inline tpcRxFeedbackPeriodDue(u8 idx)
+{
+    u64 now = g_l1cTpcMan.tpcUlDlSyncTick;
+    u64 elapsed = 0;
+    u16 periodMs = g_l1cTpcMan.tpcCfg.periodMs;
+
+    if (idx >= MAX_NODE_NUM || !g_l1cTpcMan.tpcCfg.enable
+        || now == L1_INVALID_U64 || !tpcPeriodSupported(periodMs))
+        return FALSE;
+    if (!g_ctpcLastAcceptedValid[idx])
+        return TRUE;
+    if (g_ctpcLastAcceptedTick[idx] > now){
+        g_ctpcLastAcceptedValid[idx] = FALSE;
+        return TRUE;
+    }
+
+    elapsed = now - g_ctpcLastAcceptedTick[idx];
+    if (elapsed < periodMs){
+        plLog(DBG, "cTpcListenSkip reason:period peerIdx:%u rxTick:%llu lastTick:%llu elapsed:%llu period:%u",
+            idx, now, g_ctpcLastAcceptedTick[idx], elapsed, periodMs);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void inline commitTpcRxFeedback(u8 idx)
+{
+    if (idx >= MAX_NODE_NUM)
+        return;
+    g_ctpcLastAcceptedTick[idx] = g_l1cTpcMan.tpcUlDlSyncTick;
+    g_ctpcLastAcceptedValid[idx] = TRUE;
+}
+
+static BOOL inline getCtpcFeedbackPeerIdx(u8* pPeerIdx, u8* pSchedRxSubFr)
+{
+    u8 schedRxSubFr = (l1c.subframe + 5) % 10;
+    u8 peerIdx = g_rxSourceNode[schedRxSubFr].node_index;
+
+    if (pSchedRxSubFr != NULL)
+        *pSchedRxSubFr = schedRxSubFr;
+    if (peerIdx >= MAX_NODE_NUM || peerIdx == (l1c.node_id - 1)
+        || !g_rxSourceNode[schedRxSubFr].isRx || !g_rxSourceNode[schedRxSubFr].isDataSf){
+        plLog(WARN, "cTpcListenSkip reason:bad_peer schedSf:%u peerIdx:%u self:%u isRx:%u isDataSf:%u",
+            schedRxSubFr, peerIdx, l1c.node_id,
+            g_rxSourceNode[schedRxSubFr].isRx, g_rxSourceNode[schedRxSubFr].isDataSf);
+        return FALSE;
+    }
+
+    if (pPeerIdx != NULL)
+        *pPeerIdx = peerIdx;
+    return TRUE;
+}
+
+static void inline updateCtpcFeedbackEvent(const l1c_tpc_feedback_t* pFeedback, u8 idx)
+{
+    l1cTpcFeedbackState_t* pState = NULL;
+    l1c_tpc_cfg_t* pCfg = &g_l1cTpcMan.tpcCfg;
+    s16 deltaSnr = 0;
+    s16 adjust = 0;
+    s16 rawAdjust = 0;
+    s8 maxStep = 0;
+    const char* reason = "apply";
+
+    if (idx >= MAX_NODE_NUM || !pCfg->enable || g_l1cTpcMan.tpcUlDlSyncTick == L1_INVALID_U64)
+        return;
+
+    pState = &g_l1cTpcMan.tpcFeedback[idx];
+    deltaSnr = (s16)pCfg->targetSnrDb - (s16)pFeedback->snr_db;
+    maxStep = (s8)pCfg->maxStepDb;
+    if (deltaSnr <= (s16)pCfg->deadbandDb && deltaSnr >= -(s16)pCfg->deadbandDb){
+        rawAdjust = 0;
+        adjust = 0;
+        reason = "deadband";
+    }else{
+        rawAdjust = (s16)((deltaSnr * (s16)pCfg->dynamicGainQ8) >> 8);
+        adjust = rawAdjust;
+        adjust = clampS8(adjust, (s8)(-maxStep), maxStep);
+    }
+
+    if ((s16)pFeedback->rssi_dbm > (s16)pCfg->rssiLimitDbm && adjust > 0){
+        adjust = 0;
+        reason = "rssi_limit";
+    }
+
+    pState->lastFeedback = *pFeedback;
+    pState->adjustDb = (s8)adjust;
+    pState->valid = TRUE;
+    pState->pending = (adjust != 0);
+    if (pState->pending){
+        g_l1cTpcMan.tpcRes[idx].closeLoopEvntTick = g_l1cTpcMan.tpcUlDlSyncTick;
+        g_l1cTpcMan.tpcRes[idx].closeLoopVal = pState->adjustDb;
+    }else{
+        g_l1cTpcMan.tpcRes[idx].closeLoopVal = 0;
+    }
+    plLog(INF, "Rx C-TPC fb nodeIdx %u rssi %d snr %d rsrp %d agc %u delta %d deadband %u gainQ8 %u rawAdjust %d maxStep %u adj %d reason:%s",
+        idx, pFeedback->rssi_dbm, pFeedback->snr_db, pFeedback->rsrp_dbm, pFeedback->agc,
+        deltaSnr, pCfg->deadbandDb, pCfg->dynamicGainQ8, rawAdjust, pCfg->maxStepDb,
+        pState->adjustDb, reason);
+}
+
 static s16 inline getNodeCapabilitySnr(){
     return (g_tpcNodeCapSnr > 0) ? g_tpcNodeCapSnr : TPC_NODE_CAP_SNR_TARGET_DEFAULT;
 }
@@ -282,19 +691,29 @@ static void inline setNodeCapabilitySnr(s16 capSnr){
 void resetL1cTpcPeerMan(){
     l1cTpcPeerManage_t*  peerTpcMan = &g_l1cTpcMan.peerTpcMan[0];
     u8 i = 0;
-    for(i=0; i<32; i++, peerTpcMan++){
-        setNodeCapabilitySnr(28<<2);
+    initTpcCfgIfNeeded();
+    pl_memset(g_ctpcLastAcceptedTick, 0, sizeof(g_ctpcLastAcceptedTick));
+    pl_memset(g_ctpcLastAcceptedValid, 0, sizeof(g_ctpcLastAcceptedValid));
+    for(i=0; i<MAX_NODE_NUM; i++, peerTpcMan++){
         peerTpcMan->enable = FALSE;
-        peerTpcMan->tpcMinCmdPeriod = 20;  // 20ms between 2 tpc command
-        peerTpcMan->targetSnrSetpoint = getNodeCapabilitySnr();
-        peerTpcMan->targetSnrSigma = 6;  // 1.5 for q(16,2)
-        peerTpcMan->maxStepUp = 3 << 2;  // q(16,2)
-        peerTpcMan->maxStepDw = 3 << 2;  // q(16,2)
-        peerTpcMan->measSnrVal = getNodeCapabilitySnr();  // q(16,2)
+        peerTpcMan->tpcMinCmdPeriod = g_l1cTpcMan.tpcCfg.periodMs;
+        peerTpcMan->targetSnrSetpoint = g_l1cTpcMan.tpcCfg.targetSnrDb << 2;
+        peerTpcMan->targetSnrSigma = 0;
+        peerTpcMan->maxStepUp = g_l1cTpcMan.tpcCfg.maxStepDb << 2;
+        peerTpcMan->maxStepDw = g_l1cTpcMan.tpcCfg.maxStepDb << 2;
+        peerTpcMan->measSnrVal = g_l1cTpcMan.tpcCfg.targetSnrDb << 2;
         peerTpcMan->tpcGenTick = L1_INVALID_U64;
         peerTpcMan->tpcCmdLastRpt = 0;
         peerTpcMan->tpcCmdVal = 0;
         peerTpcMan->valid = FALSE;
+        g_l1cTpcMan.tpcFeedback[i].lastFeedbackTick = L1_INVALID_U64;
+        g_l1cTpcMan.tpcFeedback[i].lastApplyTick = L1_INVALID_U64;
+        g_l1cTpcMan.tpcFeedback[i].lastSnrMeasTick = L1_INVALID_U64;
+        g_l1cTpcMan.tpcFeedback[i].lastRssiMeasTick = L1_INVALID_U64;
+        g_l1cTpcMan.tpcFeedback[i].lastRsrpMeasTick = L1_INVALID_U64;
+        g_l1cTpcMan.tpcFeedback[i].adjustDb = 0;
+        g_l1cTpcMan.tpcFeedback[i].valid = FALSE;
+        g_l1cTpcMan.tpcFeedback[i].pending = FALSE;
     }
 }
 
@@ -311,91 +730,30 @@ void checkAndSetTpcPeerMan(u8 index){
     }        
 }
 
-void updateCloseLoopTpcCmd(s16 snr, u8 idx){  // snr is q(16, 2)
-    l1cTpcPeerManage_t* pMan = NULL;
-    pMan = &g_l1cTpcMan.peerTpcMan[idx];
-    if(!pMan->enable)
+void closeLoopTpcListening(psch_data_head_t* p_header, u8* pSpecialPschPayload)
+{
+    l1c_tpc_feedback_t feedback = {0};
+    u8 schedRxSubFr = 0;
+    u8 peerIdx = 0;
+
+    if (p_header == NULL || pSpecialPschPayload == NULL)
         return;
-    // keep the latest value of reported snr
-    pMan->measSnrVal = snr;
-
-    if(pMan->measSnrVal > (pMan->targetSnrSetpoint + pMan->targetSnrSigma))
-    {
-        s16 delta = pMan->measSnrVal - pMan->targetSnrSetpoint;
-        if (delta > pMan->maxStepDw)
-            delta = pMan->maxStepDw;
-        // floor, and align to q(16,0)
-        delta = delta >> 2;
-        pMan->tpcCmdVal = (s8)(-delta);  // decrease peer tx pwr
-        pMan->tpcGenTick = g_l1cTpcMan.tpcUlDlSyncTick;
-        pMan->valid         = TRUE;
+    if (!(p_header->fn > 2 && p_header->fn < 10))
         return;
-    }
-    if(pMan->measSnrVal < (pMan->targetSnrSetpoint - pMan->targetSnrSigma))
-    {
-        s16 delta = pMan->targetSnrSetpoint - pMan->measSnrVal;
-        if (delta > pMan->maxStepUp)
-            delta = pMan->maxStepUp;
-        // rouding up, and align to q(16,0)
-        delta = (delta + 3)>>2;
-        pMan->tpcCmdVal = (s8)delta;  // increase peer tx pwr
-        pMan->tpcGenTick = g_l1cTpcMan.tpcUlDlSyncTick;
-        pMan->valid         = TRUE;
+    /* decodeTpcFeedback() is the single length/offset validation entry. */
+    if (!decodeTpcFeedback(p_header, pSpecialPschPayload, &feedback))
         return;
-    }
-    // if value is in [targetSnrSetpoint-targetSnrSigma, targetSnrSetpoint+targetSnrSigma]
-    // no handling is needed.
-    return;
-}
+    if (!getCtpcFeedbackPeerIdx(&peerIdx, &schedRxSubFr))
+        return;
+    if (!tpcFeedbackValueValid(&feedback))
+        return;
+    if (!tpcRxFeedbackPeriodDue(peerIdx))
+        return;
 
-s8 getCloseLoopTpcCmd(l1cTpcPeerManage_t* pMan){
-    s8 res = 0;
-    if(pMan->enable && pMan->valid){
-        if(g_l1cTpcMan.tpcUlDlSyncTick > pMan->tpcCmdLastRpt + pMan->tpcMinCmdPeriod){
-            res = pMan->tpcCmdVal;
-            pMan->tpcCmdLastRpt = g_l1cTpcMan.tpcUlDlSyncTick;
-            pMan->tpcCmdVal = 0;
-            pMan->valid = FALSE;
-        }
-    }
-    return res;
-}
-
-// rx side for ctpc
-static s8 inline closeLoopTpcCmdDec(u8* payload){
-    u64* pHARQ   = (u64*)(payload+sizeof(u32));
-    u8* pCtrlByte = payload+sizeof(u32) + 2*sizeof(u64);
-    BOOL hasCqiByte = ((*pHARQ) & L1_HARQ_CQI_MSK)>0;
-    u8* pTpcByte = hasCqiByte ? pCtrlByte + 1 : pCtrlByte;
-    plLog(INF, "cTpcCmdDec v:%u",(*pTpcByte));
-    return (s8)(*pTpcByte);
-}
-
-static void inline updateCtpcEvent(s8 tpcCmd, u8 idx){
-    l1cTpcRes_t* pManRes = NULL;
-    pManRes = &g_l1cTpcMan.tpcRes[idx];
-
-    // keep the latest value of reported snr
-    if(tpcCmd != 0 && g_l1cTpcMan.tpcUlDlSyncTick != L1_INVALID_U64){
-        pManRes->closeLoopEvntTick = g_l1cTpcMan.tpcUlDlSyncTick;
-        pManRes->closeLoopVal = tpcCmd;
-    }
-}
-
-void closeLoopTpcListening(psch_data_head_t* p_header, u8* pSpecialPschPayload){
-    if(p_header->fn > 2 && p_header->fn < 10){ // 0,1,2 for broadcasting infomation. do not use any of those for tpc func
-        u8 schedRxSubFr = (l1c.subframe + 5) % 10;
-        //if(schedRxSubFr != (u8)p_header->fn){
-            // sanity checking
-            // plLog(WARN, "Rx C-TPC Mismatch schedRxSubFr %d sysFr %d subFr %d", schedRxSubFr, p_header->sfn, p_header->fn);
-        // }else{
-            u8 peerIdx = g_rxSourceNode[schedRxSubFr].node_index;
-            s8 cTpc = closeLoopTpcCmdDec(pSpecialPschPayload);
-            // update close loop tpc value
-            updateCtpcEvent(cTpc, peerIdx);
-            plLog(INF, "Rx C-TPC peerIdx %d sysFr %d subFr %d", peerIdx, p_header->sfn, p_header->fn);
-       // }
-    }
+    commitTpcRxFeedback(peerIdx);
+    plLog(INF, "cTpcListenApply fn:%u schedSf:%u peerIdx:%u self:%u",
+        p_header->fn, schedRxSubFr, peerIdx, l1c.node_id);
+    updateCtpcFeedbackEvent(&feedback, peerIdx);
 }
 #endif
 
@@ -482,6 +840,21 @@ s8 getOtpcValOpenLoopTpcMan(u8 idx){
 void reClockingL1cTpcMan(){
     g_l1cTpcMan.tpcUlDlSyncTick = L1_INVALID_U64;
     pl_memset(&g_l1cTpcMan.tpcRes[0], 0, MAX_NODE_NUM * sizeof(l1cTpcRes_t));
+#if L1_CTPC_EN
+    {
+        u8 i = 0;
+        pl_memset(g_ctpcLastAcceptedTick, 0, sizeof(g_ctpcLastAcceptedTick));
+        pl_memset(g_ctpcLastAcceptedValid, 0, sizeof(g_ctpcLastAcceptedValid));
+        pl_memset(&g_l1cTpcMan.tpcFeedback[0], 0, MAX_NODE_NUM * sizeof(l1cTpcFeedbackState_t));
+        for (i = 0; i < MAX_NODE_NUM; i++){
+            g_l1cTpcMan.tpcFeedback[i].lastFeedbackTick = L1_INVALID_U64;
+            g_l1cTpcMan.tpcFeedback[i].lastApplyTick = L1_INVALID_U64;
+            g_l1cTpcMan.tpcFeedback[i].lastSnrMeasTick = L1_INVALID_U64;
+            g_l1cTpcMan.tpcFeedback[i].lastRssiMeasTick = L1_INVALID_U64;
+            g_l1cTpcMan.tpcFeedback[i].lastRsrpMeasTick = L1_INVALID_U64;
+        }
+    }
+#endif
 }
 
 static inline u8 downgradeSfMcs(u8 currSf, u8 tgtSf, u8 currMcs, u8 deltaMcs){
@@ -505,12 +878,14 @@ void set_tx_pwr_ctrl_config_tlv(s8 value, u8 mode, u8 type)
     l1i_set_sys_param(ENUM_TLV_TX_POWER_CTRL_CONFIG, &tx_power_ctrl, 1);
     l1c.dsp_command.config_req = 1;
     // debug log for tx pwr ctrl, later will set to trc level.
-    plLog(INF, "set_tx_pwr_ctrl_config_tlv v:%u, m:%u, t:%u",value,mode,type);
+    plLog(INF, "set_tx_pwr_ctrl_config_tlv v:%d, m:%u, t:%u",value,mode,type);
 }
 
 void tx_adaptive_pwr_ctrl(u8 idx){
     if (g_l1cTxPwrCtrl.txPwrCfgValid || g_l1cTxPwrCtrl.txPwrFixMode == e_TX_PWR_VAL_FIXED){
         // fix power tx or configuration is on-going.
+        plLog(INF, "cTpcPwrSkip idx:%u cfgValid:0x%x fixMode:%u",
+            idx, g_l1cTxPwrCtrl.txPwrCfgValid, g_l1cTxPwrCtrl.txPwrFixMode);
         return;
     }
     if(idx >= MAX_NODE_NUM){
@@ -519,8 +894,14 @@ void tx_adaptive_pwr_ctrl(u8 idx){
     }
     l1cTpcRes_t* pManRes = NULL;
     pManRes = &g_l1cTpcMan.tpcRes[idx];
+    plLog(INF, "cTpcPwrApply targetIdx:%u nodeid_n3:%u self:%u closeLoopVal:%d",
+        idx, l1c.nodeid_n3, l1c.node_id, pManRes->closeLoopVal);
     if(pManRes->closeLoopVal !=0){
         set_tx_pwr_ctrl_config_tlv(pManRes->closeLoopVal, e_TX_PWR_VAL_DYNAMIC, 0xA);
+#if L1_CTPC_EN
+        g_l1cTpcMan.tpcFeedback[idx].lastApplyTick = g_l1cTpcMan.tpcUlDlSyncTick;
+        g_l1cTpcMan.tpcFeedback[idx].pending = FALSE;
+#endif
         pManRes->closeLoopVal = 0;
     }else if(pManRes->openLoopVal !=0){
         set_tx_pwr_ctrl_config_tlv(pManRes->openLoopVal, e_TX_PWR_VAL_DYNAMIC, 0xB);
@@ -833,7 +1214,6 @@ u8 get_target_sf_channel(u8 supframe, u8 frame, u8 subframe , u8 act)
     if(l1c.subframe_tr_type != MEASMENT)
     {
         intfDecRlt_t pIntfDecRlt = {0};
-        u8 flag = 0;
         BOOL masterFlag = ((((frame >= 0) && (frame <= 3)) || ((frame >= 16) && (frame <= 19))) && ((subframe == 0) || (subframe == 1)));
         BOOL slaveFlag = FALSE;
 
@@ -1192,6 +1572,12 @@ void set_get_intf_dec_tlv()
     l1c.dsp_command.config_req = 1; 
     plLog(DBG, "intf_get_intf_dec_tlv %u",intf_res.intf_dec_fb);
 }
+void set_dsp_reset_tlv()
+{
+    l1i_set_sys_param(ENUM_TLV_DSP_RESET_CONFIG, TX_NULL, 1);
+    l1c.dsp_command.config_req = 1; 
+    plLog(DBG, "set_dsp_reset_tlv. \n");
+}
 #endif
 
 //<<<n-4>>> copy pdu slice from harq slice buffer to tx buffer when retx
@@ -1337,8 +1723,17 @@ u8 checkTimeoutHarqProcess(u8 target_node_id)
             if (diff_frame >= HARQ_TIMEOUT_SUBFRAME)
             {
                 Harq_tx_info* harq_info = &g_harqinfo[target_node_id -1].harq_tx_info[harqIdx];
+                u8 tx_num_before = harq_info->tx_num;
+                u8 rv_before = harq_info->rv_index;
+                u8 next_op_before = harq_info->next_operation;
+                u8 timeout_before = harq_info->timeoutflag;
+                u8 has_req_before = harq_info->hasPduReqSent;
                 plLog(DBG, "node %u harqid %u timeout xfn:%u,%u,tx num%u",
                     target_node_id, harqIdx, cur_Xfn, lastXfn, harq_info->tx_num);
+                plLog(DBG, "HARQ_TIMEOUT_DETAIL node:%u harqId:%u curXfn:%u lastXfn:%u diff:%u tx_num:%u rv:%u nextOp:%u timeoutflag:%u hasReq:%u maxTx:%u retxBefore:%u",
+                    target_node_id, harqIdx, cur_Xfn, lastXfn, diff_frame,
+                    tx_num_before, rv_before, next_op_before, timeout_before,
+                    has_req_before, l1c.max_harq_tx, retxPduNum);
                 if (harq_info->tx_num < l1c.max_harq_tx)
                 { 
                     if (harq_tx_info[harqIdx].next_operation == WAIT_FEEDBACK)//last tx data has sendout, but no fb, fb may lost, treate as dtx
@@ -1366,9 +1761,18 @@ u8 checkTimeoutHarqProcess(u8 target_node_id)
                     }                        
                     harq_info->timeoutflag = 1;
                     plLog(INF, "nodeid:%u,harqid:%u timeout,tx:%u,rv:%u,freeSliceNum%u\r\n", target_node_id, harqIdx, harq_info->tx_num,harq_info->rv_index,l1c.freeSliceNum);
+                    plLog(DBG, "HARQ_TIMEOUT_RESULT node:%u harqId:%u tx_num:%u rv:%u nextOp:%u timeoutflag:%u hasReq:%u retxAfter:%u freeSliceNum:%u",
+                        target_node_id, harqIdx, harq_info->tx_num,
+                        harq_info->rv_index, harq_info->next_operation,
+                        harq_info->timeoutflag, harq_info->hasPduReqSent,
+                        retxPduNum, l1c.freeSliceNum);
                 }
                 else
                 { //if re tx time rach max,release harq process
+                    plLog(DBG, "HARQ_TIMEOUT_RELEASE node:%u harqId:%u tx_num:%u rv:%u nextOp:%u diff:%u maxTx:%u",
+                        target_node_id, harqIdx, harq_info->tx_num,
+                        harq_info->rv_index, harq_info->next_operation,
+                        diff_frame, l1c.max_harq_tx);
                     releaseHarqProcess(harq_info);
                 }
             }
@@ -1523,14 +1927,22 @@ u8 selectRetxHarqId(u8 target_node_id, u8 allowed_tbBitmap, u16 allowedMaxTb)
                 maxW = currW;
             }
         }else if(waitReTx){
-            plLog(DBG, "Retx only: harq %u is oversized %u > %u", harqIdx, harq_tx_info[harqIdx].payload_size, allowedMaxTb);
+         plLog(DBG, "Retx only: harq %u is oversized %u > %u", harqIdx, harq_tx_info[harqIdx].payload_size, allowedMaxTb);
+     
         }
+
+			
     }
-    
+
     //find valid harq need retx, check whether can send 2 retx tb in this subframe
     //only when pair processes both wait retx and has same ratype and tb size can send in one SF
-    if (hasRetx) 
-    {    
+    if (hasRetx)
+    {
+        plLog(DBG, "HARQ_RETX_SELECT_DETAIL node:%u mode:retx_only candHarq:%u allowedBitmap:%u allowedTb:%u weight:%u tx_num:%u rv:%u timeoutflag:%u payload:%u nextOp:%u",
+            target_node_id, candHarqId, allowed_tbBitmap, allowedMaxTb, maxW,
+            harq_tx_info[candHarqId].tx_num, harq_tx_info[candHarqId].rv_index,
+            harq_tx_info[candHarqId].timeoutflag, harq_tx_info[candHarqId].payload_size,
+            harq_tx_info[candHarqId].next_operation);
         harq_tx_info[candHarqId].timeoutflag = 0;
         harq_tx_info[candHarqId].txLocked = TRUE;
         l1c.tx_harq_id[0] = candHarqId;//if no harq id pair, set harq_id[0] first, then check if can allocate harq pair
@@ -1562,6 +1974,12 @@ u8 selectRetxHarqId(u8 target_node_id, u8 allowed_tbBitmap, u16 allowedMaxTb)
                     harq_tx_info[candHarqId + 1].timeoutflag = 0;
 #endif
                     plLog(DBG, "Retx harq(%u,%u)", l1c.tx_harq_id[0],l1c.tx_harq_id[1]);
+                    plLog(DBG, "HARQ_RETX_SELECT_PAIR node:%u harq0:%u harq1:%u tx0:%u rv0:%u tx1:%u rv1:%u",
+                        target_node_id, l1c.tx_harq_id[0], l1c.tx_harq_id[1],
+                        harq_tx_info[l1c.tx_harq_id[0]].tx_num,
+                        harq_tx_info[l1c.tx_harq_id[0]].rv_index,
+                        harq_tx_info[l1c.tx_harq_id[1]].tx_num,
+                        harq_tx_info[l1c.tx_harq_id[1]].rv_index);
                     return 2;
                 }
             }
@@ -1590,6 +2008,12 @@ u8 selectRetxHarqId(u8 target_node_id, u8 allowed_tbBitmap, u16 allowedMaxTb)
                     harq_tx_info[candHarqId - 1].timeoutflag = 0;
 #endif
                     plLog(DBG, "Retx harq(%u-%u)", l1c.tx_harq_id[0],l1c.tx_harq_id[1]);
+                    plLog(DBG, "HARQ_RETX_SELECT_PAIR node:%u harq0:%u harq1:%u tx0:%u rv0:%u tx1:%u rv1:%u",
+                        target_node_id, l1c.tx_harq_id[0], l1c.tx_harq_id[1],
+                        harq_tx_info[l1c.tx_harq_id[0]].tx_num,
+                        harq_tx_info[l1c.tx_harq_id[0]].rv_index,
+                        harq_tx_info[l1c.tx_harq_id[1]].tx_num,
+                        harq_tx_info[l1c.tx_harq_id[1]].rv_index);
                     return 2;
                 }
             }
@@ -1603,6 +2027,12 @@ u8 selectRetxHarqId(u8 target_node_id, u8 allowed_tbBitmap, u16 allowedMaxTb)
         copyHarqSliceToTxBuffer(l1c.txbuffer[0], &(harq_tx_info[l1c.tx_harq_id[0]]));
 #endif
         plLog(DBG, "Retx harq(%u)", l1c.tx_harq_id[0]);
+        plLog(DBG, "HARQ_RETX_SELECT_SINGLE node:%u harq:%u tx:%u rv:%u timeoutflag:%u payload:%u",
+            target_node_id, l1c.tx_harq_id[0],
+            harq_tx_info[l1c.tx_harq_id[0]].tx_num,
+            harq_tx_info[l1c.tx_harq_id[0]].rv_index,
+            harq_tx_info[l1c.tx_harq_id[0]].timeoutflag,
+            harq_tx_info[l1c.tx_harq_id[0]].payload_size);
         return 1;
     }
     return 0;
@@ -1730,6 +2160,10 @@ u16 fillHarqFeedBackSingleNode(u8 target_nodeid, u8* specialPschPdu)
     u8 oneCqiSize = 8;// a cqi using 5bit, 8bit align
     u32 mask = 0;
     u8 index = target_nodeid - 1;
+#if L1_CTPC_EN
+    l1c_tpc_feedback_t tpcFeedback = {0};
+    u8 ctpcAppended = TX_FALSE;
+#endif
     if (g_harqFeedback.new_fb_mask & (1 << (target_nodeid - 1)))//has fb for target node 
     {  
         l1c.has_special_psch = 1;
@@ -1765,7 +2199,7 @@ u16 fillHarqFeedBackSingleNode(u8 target_nodeid, u8* specialPschPdu)
         specialPschSize = (32 + 2*64);
     }
     plLog(DBG, "fillHarqFeedBackSingleNode: Node %u node_mask %u fb_mask 0x%x fb(%llx %llx) specialPschSize %u",
-        target_nodeid, 
+        target_nodeid,
         mask,
         g_harqFeedback.new_fb_mask,
         g_harqFeedback.fb[2*index],
@@ -1773,15 +2207,44 @@ u16 fillHarqFeedBackSingleNode(u8 target_nodeid, u8* specialPschPdu)
         specialPschSize);
 
 #if L1_CTPC_EN
-    // fill tpc control byte.
-    *ptmp = 0;  // init tpc control byte.
-    if ((target_nodeid - 1) < MAX_NODE_NUM){
-        *ptmp = (u8)getCloseLoopTpcCmd(&g_l1cTpcMan.peerTpcMan[target_nodeid - 1]);       // get and set tpc control byte
+    // Append optional 4-byte TPC measurement feedback after HARQ/CQI.
+    {
+        const char* ctpcReason = "none";
+        s16 ctpcDeltaSnr = 0;
+        u8 ctpcBaseRb = 0;
+        u8 ctpcAppendRb = 0;
+
+        if (g_l1cTxPwrCtrl.txPwrFixMode == e_TX_PWR_VAL_FIXED){
+            ctpcReason = "fixpower";
+            plLog(INF, "cTpcFbSkip node:%u reason:%s baseSize:%u appendSize:%u baseRb:%u appendRb:%u delta:%d",
+                target_nodeid, ctpcReason, specialPschSize,
+                (u16)(specialPschSize + (sizeof(l1c_tpc_feedback_t) << 3)),
+                ctpcBaseRb, ctpcAppendRb, ctpcDeltaSnr);
+        }else if (prepareTpcFeedbackForPack(target_nodeid - 1, &tpcFeedback, &ctpcDeltaSnr, &ctpcReason)
+            && shouldAppendTpcFeedback(target_nodeid - 1, specialPschSize, &tpcFeedback,
+                ctpcDeltaSnr, &ctpcBaseRb, &ctpcAppendRb, &ctpcReason)){
+            pl_memcpy(ptmp, &tpcFeedback, sizeof(l1c_tpc_feedback_t));
+            specialPschSize += (u16)(sizeof(l1c_tpc_feedback_t) << 3);
+            ptmp += sizeof(l1c_tpc_feedback_t);
+            ctpcAppended = TX_TRUE;
+            commitTpcFeedback(target_nodeid - 1, &tpcFeedback);
+            plLog(INF, "cTpcFbEnc node:%u rssi:%d snr:%d rsrp:%d agc:%u size:%u delta:%d baseRb:%u appendRb:%u reason:%s",
+                target_nodeid, tpcFeedback.rssi_dbm, tpcFeedback.snr_db,
+                tpcFeedback.rsrp_dbm, tpcFeedback.agc, specialPschSize,
+                ctpcDeltaSnr, ctpcBaseRb, ctpcAppendRb, ctpcReason);
+        }else{
+            plLog(INF, "cTpcFbSkip node:%u reason:%s baseSize:%u appendSize:%u baseRb:%u appendRb:%u delta:%d",
+                target_nodeid, ctpcReason, specialPschSize,
+                (u16)(specialPschSize + (sizeof(l1c_tpc_feedback_t) << 3)),
+                ctpcBaseRb, ctpcAppendRb, ctpcDeltaSnr);
+        }
     }
-    specialPschSize += 8;  // total payload size +8 bits for now. 1 byte.
     l1c.singleNode_special_psch_nodeIdx = target_nodeid-1;
-    plLog(INF, "cTpcCmdEnc:%d %d %d", (*ptmp), (target_nodeid - 1), specialPschSize);  // debug info
-    ptmp++;               // point to next byte.
+    plLog(INF, "HARQ_FB_PACK_CTPC targetNode:%u ctpcAppended:%u size_after_ctpc:%u rssi:%d snr:%d rsrp:%d agc:%u",
+        target_nodeid, ctpcAppended, specialPschSize,
+        tpcFeedback.rssi_dbm, tpcFeedback.snr_db,
+        tpcFeedback.rsrp_dbm, tpcFeedback.agc);
+    plLog(INF, "cTpcFbPayload nodeIdx:%d size:%d", (target_nodeid - 1), specialPschSize);
 #endif
 
 #if HARQ_FB_DBG_TAG
@@ -2040,9 +2503,9 @@ void l1c_tx_preschedule_process()
 {
     u8 frame_n4 = (l1c.frame + ((l1c.subframe + 4) / 10)) & 0x1f;
     u8 subframe_n4 = (l1c.subframe + 4) % 10;
-#ifndef ANTI_INTERFERE	
+	
     topo_t* topoPtr = get_topology();
-#endif
+
     l1c.txbuffer[0] = TX_NULL; //clear tx buffer at start of preschedule
     l1c.txbuffer[1] = TX_NULL;
     u16 specialPschSize = 0; // special pschsize in bit
@@ -2054,13 +2517,13 @@ void l1c_tx_preschedule_process()
     localNodeInfos_t * pLocalNodeInfo = get_local_node_infos();
     rbResourceAlloc_t *rbRscAlloc = &(pLocalNodeInfo->rbResourceAlloc);
     int txBuffChkInd = 0; // by default, l1c tick tx-mac to check data buffer in per 1ms in dl-ul sync status.
-    
+    u32 nodeId = get_own_node_id();
     //check if n+4 is tx time for local node
     if ((SF_TX_BEACON_SF0 == l1c.action_n4) || (SF_TX_BEACON_SF1 == l1c.action_n4)
-        ||(SF_TX_CTRL_DATA == l1c.action_n4) || ((SF_TX_DATA == l1c.action_n4) 
-#ifndef ANTI_INTERFERE        
-        && (topoPtr->heartbeat & (1L << (l1c.nodeid_n4 - 1)))
-#endif        
+        ||(SF_TX_CTRL_DATA == l1c.action_n4) || ((SF_TX_DATA == l1c.action_n4)      
+//for bug#3533, check the connection is valid or not
+        && (topoPtr->connectMap[nodeId -1] & (1L << (l1c.nodeid_n4 - 1)))
+        
         ))
     {
         //clear preschedule para
@@ -2641,6 +3104,14 @@ void l1c_msgctrl_get_intf_decision_hdl()
     l1c_phyctrl.phy_next_msg = PHY_WAIT_INTF_DECISION;
     
 }
+
+void l1c_set_dsp_reset(void)
+{
+    set_dsp_reset_tlv();
+    l1c_phyctrl.phyctrl_mode = PHY_CTRL_INIT;
+    l1c_phyctrl.phy_next_msg = PHY_CTRL_DSP_RESET_READY;
+}
+
 #endif
 #ifdef COEXIST_OPTI_EN
 void l1c_msgctrl_sync_with_root_hdl(NW_L1C_SYNC_TO_ROOT_S* msg)
@@ -2656,6 +3127,53 @@ void l1c_msgctrl_sync_with_root_hdl(NW_L1C_SYNC_TO_ROOT_S* msg)
         g_l1cTickerConfigTimingAdjust.timing_adj_config.type, g_l1cTickerConfigTimingAdjust.timing_adj_config.sfn, g_l1cTickerConfigTimingAdjust.timing_adj_config.ta, l1c.frame, l1c.subframe);
 }
 #endif
+//clear context about nodes in node_list
+void l1c_rlf_clear(u32 node_list)
+{
+#ifdef ANTI_INTERFERE
+
+    u32 l1c_node_list = node_list & 0x3U;
+
+    if (l1c_node_list == 0U)
+    {
+        return;
+    }
+    for (u8 node_index = 0; node_index < 2U; node_index++)
+    {
+        u32 node_mask = 1U << node_index;
+
+        if ((l1c_node_list & node_mask) == 0U)
+        {
+            continue;
+        }
+
+        /* Release HARQ retransmissions */
+        for (u8 harq_index = 0; harq_index < MAX_HARQ_PROC_NUM; harq_index++)
+        {
+            Harq_tx_info *harq_info = &g_harqinfo[node_index].harq_tx_info[harq_index];
+
+            if (harq_info->inUse != 0U)
+            {
+                releaseHarqProcess(harq_info);
+            }
+        }
+
+        /* releaseHarqProcess preserves NDI, so clear the complete HARQ context */
+        memset(&g_harqinfo[node_index], 0, sizeof(Harq_tx_table));
+
+        /* Clear pending feedback from the old link and restore the default window */
+        g_harqFeedback.new_fb_mask &= ~node_mask;
+        g_harqFeedback.fb[2U * node_index] = 0x3fffffffffffffff;
+        g_harqFeedback.fb[2U * node_index + 1U] = 0xffffffffffffffff;
+        memcpy(&g_harqFbWinCtrl[node_index],
+               &g_harqFbWinCtrlDefault,
+               sizeof(harqFbWinCtrl_t));
+    }
+#else
+    /* Non-anti-interference cleanup is outside the scope of this change. */
+    (void)node_list;
+#endif
+}
 //AT set dsp log level
 void l1c_msgctrl_dsp_log_config_hdl(APP_L1C_DSPLOG_CONFIG_MSG_S* msg)
 {
@@ -2932,7 +3450,8 @@ void l1c_phyctrl_meas_report_hdl(rxind_meas_report_t *p_meas_report)
         g_meas_report_table[index].snr1 = p_meas_report->snr1;
         updateMeasureNewBitmap(index,0);
 #if L1_CTPC_EN
-        updateCloseLoopTpcCmd(p_meas_report->snr, index);
+        checkAndSetTpcPeerMan(index);
+        g_l1cTpcMan.tpcFeedback[index].lastSnrMeasTick = g_l1cTpcMan.tpcUlDlSyncTick;
 #endif
         traceTpcSnr = p_meas_report->snr;
     }
@@ -2943,6 +3462,11 @@ void l1c_phyctrl_meas_report_hdl(rxind_meas_report_t *p_meas_report)
         g_meas_report_table[index].rssi = g_meas_report_table[index].rssi0 > g_meas_report_table[index].rssi1 ? \
 			                                       g_meas_report_table[index].rssi0 : g_meas_report_table[index].rssi1;
 
+        g_meas_report_table[index].agc = p_meas_report->agc;
+#if L1_CTPC_EN
+        g_l1cTpcMan.tpcFeedback[index].lastRssiMeasTick = g_l1cTpcMan.tpcUlDlSyncTick;
+#endif
+
         updateMeasureNewBitmap(index,1);
     }
     if (g_meas_report_table[index].itemBitmap.rsrp)
@@ -2951,6 +3475,9 @@ void l1c_phyctrl_meas_report_hdl(rxind_meas_report_t *p_meas_report)
         g_meas_report_table[index].rsrp0 = p_meas_report->rsrp0;
         g_meas_report_table[index].rsrp1 = p_meas_report->rsrp1;
         updateMeasureNewBitmap(index,2);
+#if L1_CTPC_EN
+        g_l1cTpcMan.tpcFeedback[index].lastRsrpMeasTick = g_l1cTpcMan.tpcUlDlSyncTick;
+#endif
 #if L1_OTPC_EN
         updateRsrpOpenLoopTpcMan(p_meas_report->rsrp, index);
 #endif
@@ -3079,6 +3606,23 @@ void l1c_phyctrl_rf_status_check_confirm_hdl(rxind_rf_state_check_confirm_t* p_r
 }
 
 #ifdef ANTI_INTERFERE    
+void l1c_phyctrl_dsp_reset_ready_hdl(void)
+{
+    if (l1c_phyctrl.phy_next_msg != PHY_CTRL_DSP_RESET_READY)
+    {
+        plLog(ERR, "Waiting for dsp reset ready, when(next msg:%u)", l1c_phyctrl.phy_next_msg);
+        return;
+    }
+    
+    set_rf_config_tlv();
+    set_node_specific_config_tlv();//config node specific config to dsp
+    set_channel_control_tlv(DETACHED_MODE, NO_REASON);
+      
+    l1c_phyctrl.phy_next_msg = PHY_WAIT_RF_STATUS_CFM;
+    l1c_phyctrl.phyctrl_mode = PHY_CTRL_DSP_START;
+    return;
+}
+
 void l1c_phyctrl_intf_decision_fb_hdl(rxind_intf_decision_feedback_t* p_decision_done)
 {
     if (l1c_phyctrl.phy_next_msg != PHY_WAIT_INTF_DECISION)
@@ -3262,6 +3806,8 @@ void l1c_phyctrl_rxind_dsp_hdl(dsp_rx_bitmap_t* bitmap, sidb_t* sidb)
 #ifdef ANTI_INTERFERE
     if (bitmap->intf_decision_fb)//only when init intf decision
         l1c_phyctrl_intf_decision_fb_hdl(sidb->l1_param.curr_intf_decision_feedback);
+    if(bitmap->dsp_reset_ready)
+        l1c_phyctrl_dsp_reset_ready_hdl();
 #endif  
 }
 
