@@ -1928,7 +1928,7 @@ extern void SoftwareReset(void);
 #ifndef DYN_SF_SCHDL
         u8 idx = (rf / RF_NUM_IN_REGION);
         /*! Do pre-assignment in every schedule region.*/
-		plLog(INF,,"FIDBG nwType:%d rf:%d sf:%d nw_st:%d\r\n",default_nw_type,rf,sf,nw_st);
+		plLog(INF,"FIDBG nwType:%d rf:%d sf:%d nw_st:%d\r\n",default_nw_type,rf,sf,nw_st);
         if ((rf % RF_NUM_IN_REGION == 0) && (sf == 0) && (nw_st > NW_START_NODE_DETECT))
         {
             // FIDBG: dump the FI activation gates once per region
