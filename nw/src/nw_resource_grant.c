@@ -443,6 +443,7 @@ void update_frameInformation_rcvFI(frameResourceInfos_t* pMsg)
 
     nodeIdOfFI  = pMsg->nodeIdOfFI;
     resourceNum = pMsg->resourceNum;
+    plLog(INF, "FIDBG: FI-RX from node%d resourceNum=%d\r\n", nodeIdOfFI, resourceNum);
     if(resourceNum > MAX_RESOURCE_UNIT_NUM){
         resourceNum = MAX_RESOURCE_UNIT_NUM;
     }
@@ -736,6 +737,13 @@ void preAllocate_new_resource()
 
                 demandDiff = (s16)totalDemandNum - (s16)allocatedTotal;
 
+                // FIDBG: per-link alloc decision snapshot
+                if (totalDemandNum != 0 || allocatedTotal != 0)
+                {
+                    plLog(INF, "FIDBG preAlloc: link node%d demand=%u alloc=%u diff=%d\r\n",
+                        linkId+1, totalDemandNum, allocatedTotal, demandDiff);
+                }
+
                 if((totalDemandNum > 0) && (allocatedTotal == 0)){
                     number = totalDemandNum;
                     if(number > DEMAND_JITTER_BACKLOG_MAX_STEP){
@@ -875,6 +883,9 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number/*, u32 *resour
     pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId-1];
     pBandInfosOfLink->waitingForGrantResourceUnitNum = preAllocatedNum;
     pBandInfosOfLink->resourceOfWaitUsedMap          = resourceMap;
+
+    plLog(INF, "FIDBG search: dst=%d want=%d got=%d map=0x%lx\r\n",
+        dstNodeId, number, preAllocatedNum, resourceMap);
 
     if(pBandInfosOfLink->waitingForGrantResourceUnitNum > 0 || pBandInfosOfLink-> grantedResourceUnitNum > 0){
         bandInfosOfLocalNode.ptpLinkValidMap |= (1UL << (dstNodeId-1));
@@ -1077,8 +1088,11 @@ static void schedule_fi_control_sf(void)
     /* !step 2: send FI to MAC layer */
     put_ctlmsg_inbuff(NW_BANDWIDTH_FI, pSduBody, CTRL_MSG_SIZE(RX_NW_BANDWIDTH_FI_RX_IND_MSG_S));
     get_local_node_infos()->ctrlDataTxByte += CTRL_MSG_SIZE(RX_NW_BANDWIDTH_FI_RX_IND_MSG_S);
+    plLog(INF, "FIDBG: FI queued to MAC, len=%d ctrlDataTxByte=%d\r\n",
+        CTRL_MSG_SIZE(RX_NW_BANDWIDTH_FI_RX_IND_MSG_S),
+        get_local_node_infos()->ctrlDataTxByte);
     schedule_fi_control_sf();
-    
+
     return TRUE;
  }
 /**
@@ -1850,6 +1864,25 @@ void nw_resource_grant_fi_rx_hdl(void *msgBody)
   */
 void nw_resource_grant_periodic_update(void)
 {
+    // FIDBG: FI sequence entry, dump per-neighbour demand/allocated snapshot
+    {
+        localNodeInfos_t *p = get_local_node_infos();
+        int di;
+        plLog(INF, "FIDBG seq: demand/alloc per link:");
+        for (di = 0; di < MAX_NODE_NUM; di++)
+        {
+            if (p->dataSfDemand[di].totalDemandDataSfNum > 0 ||
+                bandInfosOfLocalNode.bandInfosOfLink[di].grantedResourceUnitNum > 0)
+            {
+                plLog(INF, " [node%d: demand=%uB/%uunits granted=%u wait=%u]",
+                    di + 1, p->dataSfDemand[di].tatalDemandDataByteNum,
+                    p->dataSfDemand[di].totalDemandDataSfNum,
+                    bandInfosOfLocalNode.bandInfosOfLink[di].grantedResourceUnitNum,
+                    bandInfosOfLocalNode.bandInfosOfLink[di].waitingForGrantResourceUnitNum);
+            }
+        }
+        plLog(INF, "\r\n");
+    }
     nw_resource_grant_update_link_infos();
     nw_resource_grant_update_demand();
 

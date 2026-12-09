@@ -1928,13 +1928,18 @@ extern void SoftwareReset(void);
 #ifndef DYN_SF_SCHDL
         u8 idx = (rf / RF_NUM_IN_REGION);
         /*! Do pre-assignment in every schedule region.*/
+		plLog(INF,,"FIDBG nwType:%d rf:%d sf:%d nw_st:%d\r\n",default_nw_type,rf,sf,nw_st);
         if ((rf % RF_NUM_IN_REGION == 0) && (sf == 0) && (nw_st > NW_START_NODE_DETECT))
-        {           
+        {
+            // FIDBG: dump the FI activation gates once per region
+            plLog(INF, "FIDBG gate: rf=%u nw_st=%d nw_type=%d MESH=%d rg_period_hit=%d\r\n",
+                rf, nw_st, default_nw_type, NW_MESH, ((rf % NW_RG_ALLOC_PERIOD_FRAMES) == 0));
             if(default_nw_type == NW_MESH)
             {
 #ifdef DYNAMIC_SF_ALLOC
                 if((rf % NW_RG_ALLOC_PERIOD_FRAMES) == 0)
                 {
+                    plLog(INF, "FIDBG: call nw_resource_grant_periodic_update (rf=%u)\r\n", rf);
                     nw_resource_grant_periodic_update();  //dynamic FI-based allocation
                 }
 #else

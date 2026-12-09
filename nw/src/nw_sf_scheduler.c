@@ -3838,7 +3838,7 @@ void nw_data_demand_req_hdl(TX_NW_DATA_BYTE_DEMAND_MSG_S * msgbody)
         }
         else
         {
-            plLog(TRC,"data_demand: nodeId:%d, req size: %ld \n",nodeId, reqPtr->byteNum);
+            plLog(INF,"FIDBG data_demand: nodeId:%d, req size: %ld \n",nodeId, reqPtr->byteNum);
             /*! it is a increment byte num. */
             if (reqPtr->type == 0)   
             {
@@ -3852,7 +3852,7 @@ void nw_data_demand_req_hdl(TX_NW_DATA_BYTE_DEMAND_MSG_S * msgbody)
 
             /*! to record max retx times for prior schedule. */
             demandPtr->has_retx_cnt = (demandPtr->has_retx_cnt > reqPtr->retxNum) ? demandPtr->has_retx_cnt : reqPtr->retxNum;
-            plLog(TRC,"data_demand: nodeId:%d,req size:%ld,totDemandByte:%ld \n",nodeId, reqPtr->byteNum, demandPtr->tatalDemandDataByteNum);
+            plLog(INF,"FIDBG data_demand: nodeId:%d,req size:%ld,totDemandByte:%ld \n",nodeId, reqPtr->byteNum, demandPtr->tatalDemandDataByteNum);
 
 #ifdef DYNAMIC_SF_ALLOC
             {
