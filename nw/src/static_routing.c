@@ -42,10 +42,17 @@ extern "C" {
     static u8 prev2[MAX_NODES_IN_SON][MAX_NODES_IN_SON] = { 0 };
     static u8 path[MAX_NODES_IN_SON][MAX_NODES_IN_SON] = { 0 };
     static RoutingTableEntry rtable[MAX_NODES_IN_SON] = { 0 };
+    static u8 backup_nexthop[MAX_NODES_IN_SON] = { 0 };
     //floyd algorithm implement
 //#define V MAX_NODES_IN_SON
 
+/* 路由算法由 nw_config.h 的 NW_MTC_ROUTE_ENABLE 控制：默认 ROUTE_STATIC，
+ * 定义该宏后切换为 ROUTE_MTC（用于评估 / 调试 MTC 方案）。 */
+#ifdef NW_MTC_ROUTE_ENABLE
+u8 g_route_type = ROUTE_MTC;
+#else
 u8 g_route_type = ROUTE_STATIC;
+#endif
 
     /// <summary>
     ///   floyid alogrithm implememnts
@@ -298,19 +305,21 @@ u8 g_route_type = ROUTE_STATIC;
     /// <param name="prenode">the precursor list from current node to source node</param>
     /// <param name="curr_node">the node from which the next hop comes </param>
     /// <param name="dest_node">the node to which a route record</param>
-    void record_path(u8 prenode, u8 curr_node, u8 dest_node)
+    void record_path(u8 prenode, u8 dest_node)
     {
-        plLog(TRC,"pre %d curr %d dest %d\n", prenode, curr_node, dest_node);
         u8 temp_buffer[MAX_NODES_IN_SON] = { 0 };
         u8 p = 0;
         s8 m, n;
         memset(temp_buffer,UNUSED,sizeof(temp_buffer));
-        
-        while (prenode != curr_node && UNUSED != prenode)
+
+        /* 沿 prev[]（0 基前驱链）回退到源点（源点 prev == UNUSED），
+         * 得到 path[dest] = [源点, 下一跳, ..., dest 前驱]，path[dest][1] 即下一跳。
+         * 不能用 1 基 own_id 作终止条件，否则 own_id 恰等于某个 0 基前驱时
+         * 会提前截断路径（E21）。 */
+        while (UNUSED != prenode)
         {
             temp_buffer[p++] = prenode;
             prenode = prev[prenode];
-            plLog(TRC,"prev 0x%x\n",prenode);
         }
         plLog(TRC,"dest 0x%x\n", dest_node);
         if (p == 0)
@@ -331,7 +340,7 @@ u8 g_route_type = ROUTE_STATIC;
         {
             if (prev[m] == UNUSED)
                 continue;
-            record_path(prev[m], get_own_node_id(), m);
+            record_path(prev[m], m);
             plLog(TRC,"path 0x%x 0x%x 0x%x 0x%x\n", path[m][0], path[m][1], path[m][2], path[m][3]);
             insert_route_entry(m, path[m][1], get_path_hop(m));
             pos = 0;
@@ -366,9 +375,17 @@ u8 g_route_type = ROUTE_STATIC;
 #endif
 
         RoutingTableEntry* entry = NULL;
-        entry = find_route_entry(dest -1); // to decrease by 1 and get the index in adjacent matrix
+
+        /* dest 为 1 基 nodeId：0 或越界直接判不可达，避免 dest-1 回绕成 0xff
+         * 误匹配 UNUSED 表项（E24）。 */
+        if (0 == dest || dest > MAX_NODES_IN_SON)
+        {
+            return UNASSIGNED_NODE_ID;
+        }
+
+        entry = find_route_entry(ID2IDX(dest));
         if (entry)
-            return entry->nextHop +1;   //plus 1 
+            return IDX2ID(entry->nextHop);
         else
             return UNASSIGNED_NODE_ID;
     }
@@ -376,10 +393,27 @@ u8 g_route_type = ROUTE_STATIC;
     /// @param dest:the destion node
     /// @return 
     /// TODO: further coding
+    void set_backup_nexthop(u8 dest, u8 next_hop)
+    {
+        if (dest < MAX_NODES_IN_SON)
+        {
+            backup_nexthop[dest] = next_hop;
+        }
+    }
+
       _NO_INSTRUMENT_   u8 find_bakup_route(u8 dest)
     {
-        // firstly to check the node  on which that the service is broken.
-        return 0;
+        if (0 == dest || dest > MAX_NODES_IN_SON)
+        {
+            return UNASSIGNED_NODE_ID;
+        }
+
+        if (UNUSED == backup_nexthop[ID2IDX(dest)])
+        {
+            return UNASSIGNED_NODE_ID;
+        }
+
+        return IDX2ID(backup_nexthop[ID2IDX(dest)]);
     }
 
     /// <summary>
@@ -393,6 +427,7 @@ u8 g_route_type = ROUTE_STATIC;
         memset(prev,UNUSED,sizeof(prev));
         memset(path, UNUSED, sizeof(path));
         memset(rtable, 0, sizeof(rtable));
+        memset(backup_nexthop, UNUSED, sizeof(backup_nexthop));
 #define OFFSETOF(type,field)	((u32)&((type*)0)->field)
 
         u32 len = OFFSETOF(RoutingTableEntry,listOfPrecursors);

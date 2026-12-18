@@ -118,7 +118,7 @@ u8  check_node_is_exist(u8 nodeId)
         return 0;
     }
 
-    return (topo.heartbeat & (1 << (nodeId -1)));
+    return (topo.heartbeat & (1u << (nodeId -1)));
 }
   _NO_INSTRUMENT_   routTable_t* get_route(void)
 {
@@ -153,7 +153,7 @@ u8 check_is_1hop_nbr(u8 nodeId)
         return 0;
     }
 
-    return nList.nListFor1HopMap & (1 << (nodeId -1));
+    return nList.nListFor1HopMap & (1u << (nodeId -1));
 }
 
 u32 query_1hop_neighbor_map(void)

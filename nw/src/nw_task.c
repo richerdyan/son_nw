@@ -221,6 +221,18 @@ void nwTaskEntry(ul32 taskInPara)
                             topoPtr->updateFlag = 0;     //clear route update flag
                         }
                     }
+#ifdef NW_MTC_ROUTE_ENABLE
+                    /* MTC 周期协商 + 网络拥塞广播（入网后每 MTC_NEGO_PERIOD_SF 个子帧一次） */
+                    {
+                        static u32 mtcNegoTick = 0;
+                        if ((0 != get_own_node_id()) && (++mtcNegoTick >= MTC_NEGO_PERIOD_SF))
+                        {
+                            mtcNegoTick = 0;
+                            nw_mtc_tx_net_congestion_msg();
+                            mw_mtc_tx_route_nego_msg();
+                        }
+                    }
+#endif
 #ifdef  ANTI_INTERFERE
                     u32 curr_ticks = osalTimeGet();
                     extern u32 bea_mon_ticks;

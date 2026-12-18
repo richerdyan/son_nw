@@ -25,6 +25,7 @@ extern "C" {
 
 #define NODE_NET_CONGESTION_THRESHOLD   90     
 #define MTC_ROUTE_NEGO_HEAD_LEN      8
+#define MTC_NEGO_PERIOD_SF           100     /* MTC 周期协商/拥塞广播间隔（子帧数） */
 
 typedef enum
 {
@@ -59,6 +60,9 @@ typedef struct
 void nw_mtc_rx_node_congestion_ind(void* pMsg);
 void nw_mtc_rx_net_congestion_ind(void *sduptr);
 void nw_mtc_rx_route_nego_msg(void *sduptr);
+void nw_mtc_route_init(void);
+int  nw_mtc_tx_net_congestion_msg(void);
+int  mw_mtc_tx_route_nego_msg(void);
 
 
 #ifdef __cplusplus
@@ -66,4 +70,3 @@ void nw_mtc_rx_route_nego_msg(void *sduptr);
 #endif 
 
 #endif
-

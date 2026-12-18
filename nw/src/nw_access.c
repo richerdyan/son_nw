@@ -38,6 +38,7 @@ extern "C" {
 #include   "cipher.h"
 #include   "cipher_key.h"
 #include   "nw_father.h"
+#include   "nw_mtc.h"
 #include   "os_porting.h"
 #include   "nw_nvm_struc.h"
 #include   "node_infos_base.h"
@@ -1878,6 +1879,7 @@ do \
         ((trace_mem_ctl_t*)bin_mem)->r_pos = ((trace_mem_ctl_t*)bin_mem)->w_pos =0;
         //initialize route process.
         rout_process_init();
+        nw_mtc_route_init();
         global1 = _tx_time_get();
         //releas TX_MAC_BUFF semaphore
         extern OSAL_SEMAPHORE tx_mac_buff_sem;

@@ -36,22 +36,34 @@ void nw_mtc_set_route_resp_ctxt(    nwMtcRouteNegoInfoHead_t        *pRouteReqHe
 
     nodeId = pRouteReqHead->nodeId;
 
-    if(!g_nwMtcRouteNegoResqCxt[nodeId].used)
+    if(nodeId == UNASSIGNED_NODE_ID || nodeId > MAX_NODE_NUM)
     {
-        g_nwMtcRouteNegoResqCxt[nodeId].used = 1;
-        g_nwMtcRouteNegoResqCxt[nodeId].nodeId = pRouteReqHead->nodeId;
-        g_nwMtcRouteNegoResqCxt[nodeId].mtcSeq = pRouteReqHead->mtcSeq;
+        plLog(ERR, "nw mtc resp ctxt invalid nodeId %d", nodeId);
+        return;
     }
 
-    num = g_nwMtcRouteNegoResqCxt[nodeId].num;
+    if(!g_nwMtcRouteNegoResqCxt[nodeId - 1].used)
+    {
+        g_nwMtcRouteNegoResqCxt[nodeId - 1].used = 1;
+        g_nwMtcRouteNegoResqCxt[nodeId - 1].nodeId = nodeId;
+        g_nwMtcRouteNegoResqCxt[nodeId - 1].mtcSeq = pRouteReqHead->mtcSeq;
+    }
 
-    g_nwMtcRouteNegoResqCxt[nodeId].routeNegoResp[num].dstNodeId = pRouteReqInfo->dstNodeId;
-    g_nwMtcRouteNegoResqCxt[nodeId].routeNegoResp[num].nextNodeId = pRouteReqInfo->nextNodeId;
-    g_nwMtcRouteNegoResqCxt[nodeId].routeNegoResp[num].hops = pRouteReqInfo->hops;
-    g_nwMtcRouteNegoResqCxt[nodeId].routeNegoResp[num].status = negoStatus;
-    g_nwMtcRouteNegoResqCxt[nodeId].routeNegoResp[num].pathBitMap = pRouteReqInfo->pathBitMap;
+    num = g_nwMtcRouteNegoResqCxt[nodeId - 1].num;
 
-    g_nwMtcRouteNegoResqCxt[nodeId].num++;
+    if(num >= MAX_TOTAL_ROUTE_PATH_NUM)
+    {
+        plLog(ERR, "nw mtc resp ctxt num overstep %d", num);
+        return;
+    }
+
+    g_nwMtcRouteNegoResqCxt[nodeId - 1].routeNegoResp[num].dstNodeId = pRouteReqInfo->dstNodeId;
+    g_nwMtcRouteNegoResqCxt[nodeId - 1].routeNegoResp[num].nextNodeId = pRouteReqInfo->nextNodeId;
+    g_nwMtcRouteNegoResqCxt[nodeId - 1].routeNegoResp[num].hops = pRouteReqInfo->hops;
+    g_nwMtcRouteNegoResqCxt[nodeId - 1].routeNegoResp[num].status = negoStatus;
+    g_nwMtcRouteNegoResqCxt[nodeId - 1].routeNegoResp[num].pathBitMap = pRouteReqInfo->pathBitMap;
+
+    g_nwMtcRouteNegoResqCxt[nodeId - 1].num++;
 
     return;
     
@@ -88,7 +100,7 @@ int nw_mtc_route_nego_req_proc(nwMtcRouteNegoInfo_t *pRouteNegoReq, u8 srcNodeID
     mtcRouteEntry   *pMtcRouteEntry = NULL;
     nodeMtcRouteEntryList       *pLocalNodeMtcRouteList = NULL;
     u8  selectRouteEntryNum = 0;
-    u8  routeCongestionResult = 0;
+    u8  routeCongestionResult = NEGOTIATION_UNAVAILABLE_UNKNOW;   /* 默认无法判定，避免误放行(E20) */
     u8  ownNodeId = get_own_node_id();
     u8  i = 0;
     u8  dstNodeId = 0;
@@ -116,9 +128,15 @@ int nw_mtc_route_nego_req_proc(nwMtcRouteNegoInfo_t *pRouteNegoReq, u8 srcNodeID
         return pRouteNegoReq->status;
     }
     
-    selectRouteEntryNum = pLocalNodeMtcRouteList->routeCount[pRouteNegoReq->dstNodeId];
-    
     dstNodeId = pRouteNegoReq->dstNodeId;
+
+    if(dstNodeId >= MAX_VERTICES)
+    {
+        plLog(ERR, "nw mtc req dstNodeId invalid %d", dstNodeId);
+        return NEGOTIATION_UNAVAILABLE_UNKNOW;
+    }
+
+    selectRouteEntryNum = pLocalNodeMtcRouteList->routeCount[dstNodeId];
 
     if(!selectRouteEntryNum)
     {
@@ -132,7 +150,8 @@ int nw_mtc_route_nego_req_proc(nwMtcRouteNegoInfo_t *pRouteNegoReq, u8 srcNodeID
         if(pMtcRouteEntry->negotiation_status == NEGOTIATION_DEFAULT_AVAILABLE || 
            pMtcRouteEntry->negotiation_status == NEGOTIATION_IN_PROGRESS)
         {
-            if(pMtcRouteEntry->pathBitMap & (1 << srcNodeID))
+            if((srcNodeID >= 1 && srcNodeID <= MAX_VERTICES) &&
+               (pMtcRouteEntry->pathBitMap & (1u << (srcNodeID - 1))))
             {
                 if(pRouteNegoReq->hops > pMtcRouteEntry->hops)
                 {
@@ -184,7 +203,13 @@ int nw_mtc_route_nego_resp_proc(u8 nodeId, nwMtcRouteNegoInfo_t *pRouteNegoResp)
     }
 
     dstNodeId = pRouteNegoResp->dstNodeId;
-    
+
+    if(dstNodeId >= MAX_VERTICES)
+    {
+        plLog(ERR, "nw mtc resp dstNodeId invalid %d", dstNodeId);
+        return NW_ERR;
+    }
+
     for(i = 0; i < pNodeRouteEntryList->routeCount[dstNodeId]; i++)
     {
         pMtcRouteEntry = &pNodeRouteEntryList->nodeRouteEntry[dstNodeId][i];
@@ -195,8 +220,8 @@ int nw_mtc_route_nego_resp_proc(u8 nodeId, nwMtcRouteNegoInfo_t *pRouteNegoResp)
         {
             pMtcRouteEntry->negotiation_status = pRouteNegoResp->status;
 
-            if(NEGOTIATION_DEFAULT_AVAILABLE !=  pMtcRouteEntry->negotiation_status || 
-               NEGOTIATION_AVAILABLE !=  pMtcRouteEntry->negotiation_status)
+            if(NEGOTIATION_DEFAULT_AVAILABLE != pMtcRouteEntry->negotiation_status &&
+               NEGOTIATION_AVAILABLE        != pMtcRouteEntry->negotiation_status)
             {
                  pMtcRouteEntry->isValid = 0;
                  pNodeRouteEntryList->routeCount[dstNodeId]--;
@@ -287,8 +312,8 @@ int nw_mtc_tx_net_congestion_msg()
 
         pMtcNodeCongSts = &netNodeCongStsMsgData.nodeCongSts[netNodeCongStsMsgData.nodeNum];
         
-        pMtcNodeCongSts->nodeId = i;
-        pMtcNodeCongSts->nodeMtcSeq = get_node_mtc_seq(i);
+        pMtcNodeCongSts->nodeId = i + 1;
+        pMtcNodeCongSts->nodeMtcSeq = get_node_mtc_seq(i + 1);
         pMtcNodeCongSts->nodeCongSts = get_node_congestion_status(i);
         
         netNodeCongStsMsgData.nodeNum++;
@@ -349,6 +374,11 @@ int mw_mtc_tx_route_nego_msg()
     {
         for(int j = 0; j < pLocalNodeMtcRouteList->routeCount[i]; j++)
         {
+            if (msgLen + sizeof(nwMtcRouteNegoInfo_t) > sizeof(msgBuff))
+            {
+                plLog(ERR, "nw mtc nego req msg over size");
+                return NW_ERR;
+            }
             pRouteNegoReqInfo = (nwMtcRouteNegoInfo_t *)(msgBuff + msgLen);
             pRouteNegoReqInfo->dstNodeId = i;
             pRouteNegoReqInfo->nextNodeId = pLocalNodeMtcRouteList->nodeRouteEntry[i][j].next_hop;
@@ -365,35 +395,50 @@ int mw_mtc_tx_route_nego_msg()
     
     for(int i = 0; i < MAX_VERTICES; i++)
     {
-        if(g_nwMtcRouteNegoResqCxt[i].used)
+        if(!g_nwMtcRouteNegoResqCxt[i].used)
         {
             continue;
         }
         
-        if(g_nwMtcRouteNegoResqCxt[i].num)
+        if(!g_nwMtcRouteNegoResqCxt[i].num)
         {
             continue;
         }
         
+        if (msgLen + sizeof(nwMtcRouteNegoInfoHead_t) > sizeof(msgBuff))
+        {
+            plLog(ERR, "nw mtc nego resp msg over size");
+            return NW_ERR;
+        }
+
         routeNegoRespNum = 0;
         pRouteNegoRespHead = (nwMtcRouteNegoInfoHead_t *)(msgBuff + msgLen);
-        pRouteNegoRespHead->nodeId = i;
+        pRouteNegoRespHead->nodeId = g_nwMtcRouteNegoResqCxt[i].nodeId;
         pRouteNegoRespHead->mtcSeq = g_nwMtcRouteNegoResqCxt[i].mtcSeq;
         msgLen += sizeof(nwMtcRouteNegoInfoHead_t);
         
         for(int j = 0; j < g_nwMtcRouteNegoResqCxt[i].num; j++)
         {
+            if (msgLen + sizeof(nwMtcRouteNegoInfo_t) > sizeof(msgBuff))
+            {
+                plLog(ERR, "nw mtc nego resp msg over size");
+                return NW_ERR;
+            }
             pRouteNegoRespInfo = (nwMtcRouteNegoInfo_t *)(msgBuff + msgLen);
-            pRouteNegoRespInfo->dstNodeId = g_nwMtcRouteNegoResqCxt->routeNegoResp[j].dstNodeId;
-            pRouteNegoRespInfo->nextNodeId = g_nwMtcRouteNegoResqCxt->routeNegoResp[j].nextNodeId;
-            pRouteNegoRespInfo->hops = g_nwMtcRouteNegoResqCxt->routeNegoResp[j].hops;
-            pRouteNegoRespInfo->status = g_nwMtcRouteNegoResqCxt->routeNegoResp[j].status;
-            pRouteNegoRespInfo->pathBitMap = g_nwMtcRouteNegoResqCxt->routeNegoResp[j].pathBitMap;
+            pRouteNegoRespInfo->dstNodeId = g_nwMtcRouteNegoResqCxt[i].routeNegoResp[j].dstNodeId;
+            pRouteNegoRespInfo->nextNodeId = g_nwMtcRouteNegoResqCxt[i].routeNegoResp[j].nextNodeId;
+            pRouteNegoRespInfo->hops = g_nwMtcRouteNegoResqCxt[i].routeNegoResp[j].hops;
+            pRouteNegoRespInfo->status = g_nwMtcRouteNegoResqCxt[i].routeNegoResp[j].status;
+            pRouteNegoRespInfo->pathBitMap = g_nwMtcRouteNegoResqCxt[i].routeNegoResp[j].pathBitMap;
             
             msgLen += sizeof(nwMtcRouteNegoInfo_t);
             routeNegoRespNum++;
         }
         pRouteNegoRespHead->num = routeNegoRespNum;
+
+        /* 已打包发送，复位计数与 used，避免重复发送与 num 越界 */
+        g_nwMtcRouteNegoResqCxt[i].num = 0;
+        g_nwMtcRouteNegoResqCxt[i].used = 0;
 
         routeNegoRespNodeNum++;
     }    
@@ -435,11 +480,11 @@ void nw_mtc_rx_node_congestion_ind(void* pMsg)
     nodeCurCongestionStatus = (pMsgBody->txSfNum * 100) / pMsgBody->totalSfNum;
     if(nodeCurCongestionStatus >= NODE_NET_CONGESTION_THRESHOLD)
     {
-        set_congested_node(ownNodeId, NODE_NET_CONGESTION);
+        set_congested_node(ownNodeId - 1, NODE_NET_CONGESTION);
     }
     else
     {
-        set_congested_node(ownNodeId, NODE_NET_FREE);
+        set_congested_node(ownNodeId - 1, NODE_NET_FREE);
     }
     
     return;
@@ -470,11 +515,11 @@ void nw_mtc_rx_net_congestion_ind(void *sduptr)
             continue;
         }
 
-        if(NW_OK != nw_mtc_seq_is_new(pMtcNodeCongSts->nodeCongSts, pMtcNodeCongSts->nodeMtcSeq))
+        if(NW_OK != nw_mtc_seq_is_new(pMtcNodeCongSts->nodeId, pMtcNodeCongSts->nodeMtcSeq))
         {
             continue;
         }
-        set_congested_node(pMtcNodeCongSts->nodeId, pMtcNodeCongSts->nodeCongSts);
+        set_congested_node(pMtcNodeCongSts->nodeId - 1, pMtcNodeCongSts->nodeCongSts);
     }
     
 	return;
@@ -517,6 +562,8 @@ void nw_mtc_rx_route_nego_msg(void *sduptr)
 
         if(NW_OK != nw_mtc_seq_is_new(pRouteNegoReqHead->nodeId, pRouteNegoReqHead->mtcSeq))
         {
+            /* 序号重复：仍需跳过该节点的 num 个信息体，否则后续解析错位 */
+            msgLen += sizeof(nwMtcRouteNegoInfo_t) * pRouteNegoReqHead->num;
             continue;
         }
         
@@ -525,7 +572,8 @@ void nw_mtc_rx_route_nego_msg(void *sduptr)
             pRouteNegoReqInfo = (nwMtcRouteNegoInfo_t *)(pMsgBuff + msgLen);
             msgLen += sizeof(nwMtcRouteNegoInfo_t);
             
-            if(pRouteNegoReqInfo->pathBitMap & (1 << ownNodeId))
+            if((ownNodeId >= 1 && ownNodeId <= MAX_VERTICES) &&
+               (pRouteNegoReqInfo->pathBitMap & (1u << (ownNodeId - 1))))
             {
                 routeCongestionResult = nw_mtc_route_nego_req_proc(pRouteNegoReqInfo, pRouteNegoReqHead->nodeId);
                 nw_mtc_set_route_resp_ctxt(pRouteNegoReqHead, pRouteNegoReqInfo, routeCongestionResult);                       
@@ -568,7 +616,3 @@ void nw_mtc_rx_route_nego_msg(void *sduptr)
     return;
         
 }
-
-
-
-

@@ -310,6 +310,11 @@ void mtc_dijkstra(int src)
 
 u8  get_node_congestion_status(u8 nodeId)
 {
+    if(nodeId >= MAX_VERTICES)
+    {
+        return 0;
+    }
+
     return congested[nodeId];
 }
 
@@ -376,7 +381,7 @@ void update_select_nego_route_to_dst_node(u8 dstNodeId, nodeMtcRouteEntryList *p
             continue;
         }
 
-        pSelectRouteEntry = select_need_negotiation_route_entry(i, &selectRouteEntryIdx);
+        pSelectRouteEntry = select_need_negotiation_route_entry(dstNodeId, &selectRouteEntryIdx);
         if(NULL == pSelectRouteEntry)
         {
             break;
@@ -385,7 +390,7 @@ void update_select_nego_route_to_dst_node(u8 dstNodeId, nodeMtcRouteEntryList *p
         pMtcRouteEntry->isValid = 1;
         pMtcRouteEntry->roueteEntryIdx = selectRouteEntryIdx;
         pMtcRouteEntry->distance = pSelectRouteEntry->distance;
-        pMtcRouteEntry->dst_node_id = i;
+        pMtcRouteEntry->dst_node_id = dstNodeId;
         pMtcRouteEntry->hops = pSelectRouteEntry->hops;
         pMtcRouteEntry->next_hop = pSelectRouteEntry->next_hop;
         pMtcRouteEntry->path_len = pSelectRouteEntry->path_len;
@@ -525,13 +530,14 @@ void mtc_select_nego_route()
                 continue;
             }
 
-            if(!pLocalNodeMtcRouteList->routeCount)
+            if(!pLocalNodeMtcRouteList->routeCount[i])
             {
                 first_select_nego_route_to_dst_node(i, pLocalNodeMtcRouteList);
             }
             else
             {
-                update_select_nego_route_to_dst_node(i, pLocalNodeMtcRouteList);
+                /* 拓扑变化后 route_table 已重算，直接按最新结果整体重选该目的的多径候选 */
+                first_select_nego_route_to_dst_node(i, pLocalNodeMtcRouteList);
             }
         }        
     }
@@ -544,11 +550,16 @@ void mtc_select_nego_route()
 
 void set_route_entry_status(u8 dstNodeID, u16 routeIdx, u32 status)
 {
-    if(!route_counts[routeIdx])
+    if(dstNodeID >= MAX_VERTICES || routeIdx >= MAX_PATHS)
     {
         return;
     }
-    
+
+    if(routeIdx >= route_counts[dstNodeID])
+    {
+        return;
+    }
+
     route_table[dstNodeID][routeIdx].negotiation_status = status;
     
 }
@@ -654,33 +665,33 @@ void update_mtc_route_table_with_congestion()
 
 nodeMtcRouteEntryList   *get_node_mtc_route_list(u8 nodeId)
 {
-    if(nodeId == UNASSIGNED_NODE_ID  || nodeId >= MAX_NODE_NUM)
+    if(nodeId == UNASSIGNED_NODE_ID || nodeId > MAX_NODE_NUM)
     {
         return NULL;
     }
-    
-    return &g_nodeMtcRouteEntryList[nodeId];
+
+    return &g_nodeMtcRouteEntryList[nodeId - 1];
 }
 
 u16 get_node_mtc_seq(u8 nodeId)
 {
-    if(nodeId == UNASSIGNED_NODE_ID  || nodeId >= MAX_NODE_NUM)
+    if(nodeId == UNASSIGNED_NODE_ID || nodeId > MAX_NODE_NUM)
     {
         return 0;
     }
-    
-    return g_nodeMtcRouteEntryList[nodeId].nodeMtcSeq;    
+
+    return g_nodeMtcRouteEntryList[nodeId - 1].nodeMtcSeq;
 }
 
 
 int set_node_mtc_seq(u8 nodeId, u16 newMtcSeq)
 {
-    if(nodeId == UNASSIGNED_NODE_ID  || nodeId >= MAX_NODE_NUM)
+    if(nodeId == UNASSIGNED_NODE_ID || nodeId > MAX_NODE_NUM)
     {
         return NW_ERR;
     }
-    
-    g_nodeMtcRouteEntryList[nodeId].nodeMtcSeq = newMtcSeq;
+
+    g_nodeMtcRouteEntryList[nodeId - 1].nodeMtcSeq = newMtcSeq;
 
     return NW_OK;
 }
@@ -691,7 +702,13 @@ void create_adjacent_mtc_edges_table(u32* conn_map)
     u8 i, j = 0;
     u32 ptr = 0;
     topo_t* topo = get_topology();
-    
+
+    // 复位边表：head[] 用 INVALID_INDEX(-1) 填充、edge_count 清零，
+    // 否则首次建图会形成自环导致 mtc_dijkstra 死循环，
+    // 且重复建图会累积陈旧边直至耗尽 MAX_EDGES。
+    memset(head, 0xff, sizeof(head));
+    edge_count = 0;
+
     for (i = 0; i < MAX_NODES_IN_SON; i++)
     {
         ptr = conn_map[i];
@@ -717,6 +734,12 @@ void est_mtc_route_table()
         }
         
         insert_route_entry(m, route_table[m][0].next_hop, route_table[m][0].hops);
+
+        /* 次优路径(下标1)作为备用下一跳接入转发回退；协商接通后再按 AVAILABLE 状态门控 */
+        if (route_counts[m] > 1)
+        {
+            set_backup_nexthop(m, route_table[m][1].next_hop);
+        }
     }
 }
 
@@ -741,5 +764,3 @@ void mtc_route(u32 conn_map[], u8 src)
 #ifdef __cplusplus
 }
 #endif
-
-

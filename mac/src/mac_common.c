@@ -2910,6 +2910,10 @@ void nbrNodeOfflineCheck(void)
     nextHopId = g_macNextHopIdStub;
 #else
     nextHopId = find_nexthop(nodeId);
+    if (0 == nextHopId || 0 == check_is_1hop_nbr(nextHopId))
+    {
+        nextHopId = find_bakup_route(nodeId);
+    }
 #endif
     return nextHopId;
 }

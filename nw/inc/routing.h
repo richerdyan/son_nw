@@ -32,6 +32,15 @@ typedef enum
     ROUTE_MTC
 }route_type;
 
+/* ----------------------------------------------------------------------
+ * 节点编号约定（统一 0/1 基）
+ *   对外 nodeId 为 1 基：1..MAX_NODES_IN_SON，0 表示未分配(UNASSIGNED)。
+ *   内部图/路由下标（graph/prev/path/rtable）与 pathBitMap 位为 0 基：0..31。
+ *   跨边界一律经 ID2IDX / IDX2ID 转换，禁止手写 ±1。
+ * ---------------------------------------------------------------------- */
+#define ID2IDX(id)   ((id) - 1)
+#define IDX2ID(idx)  ((idx) + 1)
+
 typedef enum Route_Status_Type
 {
     ACTIVE = 0,       // Entry is active
@@ -64,6 +73,8 @@ typedef struct
 /// <returns> 0: not found next hop id
 ///           others: found next hop id</returns>
 u8 find_nexthop(u8 dest);
+u8 find_bakup_route(u8 dest);
+void set_backup_nexthop(u8 dest, u8 next_hop);   /* dest/next_hop 均为 0 基 */
 
 //routing process initial.
 u8 rout_process_init(void);

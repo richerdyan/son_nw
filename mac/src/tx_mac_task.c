@@ -5392,6 +5392,26 @@ extern u32 g_TotTxByteUm;
 extern u32 g_TotTxByteAm;
 extern u32 g_TotTxByteAmTot;
 // just respond the the timer, there is no message body need to handle.
+#ifdef NW_MTC_ROUTE_ENABLE
+/* local congestion window: 100 subframes (100ms); txSfNum/totalSfNum are u8, window <= 255 */
+#define MTC_CONG_WIN_SF     100
+#define MTC_CONG_WIN_TICKS  10    /* 100 sf / 10 sf per 10ms tick */
+static u16 g_mtcTxSfCnt = 0;
+
+static void tx_mac_report_node_congestion(u8 txSfNum, u8 totalSfNum)
+{
+    TX_NW_NODE_CONGESTION_IND_MSG_S* msgBody = TX_NULL;
+    if (TX_SUCCESS == osalBlockGetApi((void**)&msgBody, MSG_BLOCK, sizeof(TX_NW_NODE_CONGESTION_IND_MSG_S), 0, __func__, __LINE__))
+    {
+        msgBody->txSfNum = txSfNum;
+        msgBody->totalSfNum = totalSfNum;
+        if (TX_SUCCESS != ps_SendMsg(MAC_TX_TASK_ID, TX_NW_MTC_NODE_CONGESTIION_IND, NW_TASK_ID, (u32*)msgBody, sizeof(TX_NW_NODE_CONGESTION_IND_MSG_S)))
+        {
+            plLog(ERR, "sendMsg TX_NW_MTC_NODE_CONGESTIION_IND fail");
+        }
+    }
+}
+#endif
 void tx_mac_periodic_timer_hdl()
 {
     // Things to do:
@@ -5403,6 +5423,17 @@ void tx_mac_periodic_timer_hdl()
             reportMacDemandSync();
         }
     }
+#ifdef NW_MTC_ROUTE_ENABLE
+    {
+        static u8 mtcCongTick = 0;
+        if (++mtcCongTick >= MTC_CONG_WIN_TICKS)
+        {
+            mtcCongTick = 0;
+            tx_mac_report_node_congestion((u8)g_mtcTxSfCnt, MTC_CONG_WIN_SF);
+            g_mtcTxSfCnt = 0;
+        }
+    }
+#endif
     // 1. Report MAC throughput
     //reportMacTput();
 #ifdef PC_TEST
@@ -5867,6 +5898,9 @@ void txMacTaskEntry(ul32 taskInPara)
                         }
                         */
                         subframe_tx_indication_hdl((L1C_TX_SF_TX_IND_MSG_S*)msg.msgBody);
+#ifdef NW_MTC_ROUTE_ENABLE
+                        g_mtcTxSfCnt++;
+#endif
 #ifndef DYN_SF_SCHDL						
                         if((default_nw_type == NW_D2D) || (default_nw_type == NW_STAR) || (default_nw_type == NW_MESH_D2D))
 						{
