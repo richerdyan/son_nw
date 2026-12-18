@@ -686,11 +686,9 @@ void nw_resource_grant_fi_rx_hdl(void *msgBody)
     nwSduIndMsg_t        *pInd;
     ctrl_msg_t           *pCtrl;
     frameResourceInfos_t  fiLocal;
-
     if(msgBody == NULL){
         return;
     }
-
     /* NW body from RX MAC is nwSduIndMsg_t: [macRxheader_t][ctrl_msg_t][payload]. */
     pInd  = (nwSduIndMsg_t *)msgBody;
     pCtrl = (ctrl_msg_t *)(pInd->aucData);
@@ -700,7 +698,6 @@ void nw_resource_grant_fi_rx_hdl(void *msgBody)
         return;
     }
     memcpy(&fiLocal, pCtrl->msgbody, sizeof(fiLocal));
-
     mftdmaHandleFrameInformation(&fiLocal);
 }
 

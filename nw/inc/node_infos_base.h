@@ -47,6 +47,14 @@ typedef struct
     u8   totalDemandDataSfNum;                       ///< total num of demanded data Sf of local node
     u8   grantedDataSfNum;                           ///< Num of data sf that have been granted, but Still not to be used.
     u8   waitingForGrantDataSfNum;                  ///< Num of Data sf that have been required and waiting for grant from dst Node. 
+    u32  tatalArqDemandByteNum;                     ///< pending ARQ feedback bytes (control plane, not converted to data RU)
+    u16  amWinUsed;                                 ///< AM TX window occupancy reported by MAC (SDUs)
+    u8   amActive;                                  ///< 1: this link has AM traffic and needs ARQ feedback opportunities
+    u8   fbHoldCnt;                                 ///< keep the feedback opportunity alive for this many periods
+    u8   fbRuNeed;                                  ///< feedback-only RUs needed this period after control cells
+    u8   fbCurFix;                                  ///< additional RUs the current placement still needs for the feedback target
+    u8   peerFbRuNeed;                              ///< extra feedback RUs the peer (our AM receiver) needs; protects its TX grid
+    u8   reservedDemand[1];
 #endif
 }bandDemandInfos_t; 
 
@@ -63,6 +71,7 @@ typedef struct
     u8  sfType;      ///< which subframe type 0~7
     u8  mcs;         ///< when tx, tx mcs
     u8  fixFlag;
+    u8  ctrlKind;    ///< DYNAMIC_SF_ALLOC: 0 none, 1 FI cell, 2 ARQ-feedback cell, 3 spare ARQ-only role
 }sf_schdl_t;
 
 

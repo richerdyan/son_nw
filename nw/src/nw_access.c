@@ -69,8 +69,11 @@ u32 bea_recv_time_dura = NODE_RECV_BEACON_TMR_DURA;
 u32 w_join_cnf_time_dura = JOIN_NW_DURA;
 u32 bea_mon_ticks = 0;  //to check the beacon alive counters
 u8 running_case_mark = 0;
+#define ROOT_RESEL_CONFIRM  (1)   /* multi-hop: confirm-window rounds before the min online node self-elects */
+#define ROOT_RESEL_SEARCH_DURA  (TIME_TO_TICKS(32*10))   /* multi-hop: re-election search round = 1 superframe (320ms) */
 ra_st  nw_st = NW_INIT;
 bool has_join_network = FALSE;
+u8  rootNodeId = 1;             /* running root id (multi-hop root re-election); init = NVM nodeId==1 */
 fault_handler_st f_handler_st = NW_NORMAL;
 tx_mac_buff_t pmsg_ctl_buff[TX_MAC_QUE_SIZE-1];
 
@@ -362,6 +365,8 @@ extern void setLogRefTimestamp(u32 clock_master);
                 pNodefor1Hop = &pNeighborList->node1Hop[msgbody->temp_id - 1];
                 ta = pNodefor1Hop->rxWinStart;
                 plLog(INF, "nw_join_nw_request_recv_hdl-temp_id-ta %d,%d\n", msgbody->temp_id, ta);
+                plLog(INF, "MeshSync: recv msg3 child=%d rxWinStart=%d ta_half=%d\n",
+                      msgbody->temp_id, ta, ta/2);
 #ifdef	ANTI_INTERFERE		
 				cached_join_cnf[msgbody->temp_id - 1].ta = ta/2;
 				cached_join_cnf[msgbody->temp_id - 1].nodeid = msgbody->temp_id;
@@ -413,6 +418,10 @@ extern void setLogRefTimestamp(u32 clock_master);
 				//however field:relay_father_id should be reserved for further multi_hops network.
 				conf_msg->relay_father_id = myNodeId;
 				conf_msg->ta = (s16)(ta/2);    //get it from TA_REPORT
+				conf_msg->father_ta_adj = get_local_node_infos()->txTaAdj;    //multi-hop: father's cumulated TA to centra
+				conf_msg->father_clock_rank = get_local_node_infos()->layer;  //multi-hop: father's layer (root=1, +1 per hop)
+				plLog(INF, "MeshSync: pack msg2 child=%d myTa=%d myLayer=%d\n",
+				      msgbody->temp_id, get_local_node_infos()->txTaAdj, get_local_node_infos()->layer);
 				memcpy(conf_msg->acc_node_addr,msgbody->acc_node_addr,MAC_ADDR_LEN);
 				//conf_msg->master_clk = getLogRefTimestamp();//osalTimeGet();
 				//conf_msg->offset = 0;
@@ -424,6 +433,12 @@ extern void setLogRefTimestamp(u32 clock_master);
 				put_ctlmsg_inbuff(NW_JOIN_IN_NW_CONFIRM, sdubody, len);
 				get_local_node_infos()->ctrlDataTxByte += len; //update
 				get_local_node_infos()->ctrlDataClear = 0;
+				/* multi-hop: a node that admits a child becomes a relay (PROXY) */
+				if (get_own_node_role() == LEAF_NODE)
+				{
+					set_own_node_role(PROXY_NODE);
+					plLog(INF, "MeshSync: node %d upgraded LEAF->PROXY\n", myNodeId);
+				}
 				#ifdef DYN_SF_SCHDL
                 ctrlSfNum++;
                 #endif
@@ -470,15 +485,17 @@ extern void setLogRefTimestamp(u32 clock_master);
                 //construct message to L1C
                 //msg_head_struct_t* msg = NW_MALLOC(sizeof(msg_head_struct_t));
                 plLog(INF, "ready to update TA\r\n");
-				plLog(INF, "receive conf_msg rand_value(JOIN_CNF):%d,TA:%d,log clock changed,old:%d,master_clk:%d", msgbody->rand_value,msgbody->ta,getLogRefTimestamp(),msgbody->master_clk);
+				plLog(INF, "receive conf_msg rand_value:%d,TA:%d,log clock changed,old:%d,master_clk:%d", msgbody->rand_value,msgbody->ta,getLogRefTimestamp(),msgbody->master_clk);
 
                 setLogRefTimestamp(msgbody->master_clk + msgbody->offset);
                 
                 //according to the TA in join netowrk conf message to update 1hop neighbours clck,
                 //and send TA indicate to LIC.
                 //and then need to update recv windows on 7th subframe.
+                plLog(INF, "MeshSync: rcv msg2 father=%d father_ta_adj=%d father_rank=%d ta=%d\n",
+                      fatherNode, msgbody->father_ta_adj, msgbody->father_clock_rank, msgbody->ta);
                 set_own_father_node(fatherNode);
-                if (update_ReferenceClock_rcvMsg2(msgbody->ta))
+                if (update_ReferenceClock_rcvMsg2(msgbody->ta, msgbody->father_ta_adj, msgbody->father_clock_rank))
                 {
                     plLog(INF, "SEND TA to LIC\r\n");
                 }
@@ -514,7 +531,7 @@ extern void setLogRefTimestamp(u32 clock_master);
                 		//and send TA indicate to LIC.
                 		//and then need to update recv windows on 7th subframe.
                 		set_own_father_node(fatherNode);
-                		if (update_ReferenceClock_rcvMsg2(acc->ta))
+                		if (update_ReferenceClock_rcvMsg2(acc->ta, 0, 0))
                 		{
                     		plLog(INF, "SEND TA to LIC\r\n");
                 		}
@@ -889,30 +906,51 @@ do \
         {
             nNodefor1Hop_t* hop_1 = NULL;
             u8 father_id = UNASSIGNED_NODE_ID;
-            s8 snrN2L = 0;
-            u32 connectMap = (get_neighbour_list())->nListFor1HopMap;   
-            u8 markId = UNASSIGNED_NODE_ID;
-            
-            hop_1 = get_1_hop_neighbour_infos(1); //  directly   
+            u8 fallback_id = UNASSIGNED_NODE_ID;
+            s8 best_rank = 0x7f;        /* smaller = closer to root */
+            s8 best_rssi = -128;
+            s8 fallback_rssi = -128;
+            u32 connectMap = (get_neighbour_list())->nListFor1HopMap;
+
+            hop_1 = get_1_hop_neighbour_infos(1); //  directly
             for (u8 m = 0; m < MAX_NODE_NUM; m++)
             {
                 if(connectMap & (1L<<m))
                 {
-                    markId = m + 1;
-                    //in the first node search phase ,only rssi value is available.
-                    if (snrN2L <= hop_1->rssiN2L)
+                    s8 rank = cal_clk_rank(m + 1);  /* hop count to root; -1 = unreachable/loop */
+                    s8 rssi = hop_1->rssiN2L;
+                    if (rank >= 0)
                     {
-                        snrN2L = hop_1->rssiN2L;
-                        father_id = (m+1);
+                        /* multi-hop: prefer reachable & closer-to-root father; rssi as tie-break */
+                        if ((father_id == UNASSIGNED_NODE_ID) ||
+                            (rank < best_rank) ||
+                            ((rank == best_rank) && (rssi > best_rssi)))
+                        {
+                            best_rank = rank;
+                            best_rssi = rssi;
+                            father_id = (m + 1);
+                        }
+                    }
+                    else if ((fallback_id == UNASSIGNED_NODE_ID) || (rssi > fallback_rssi))
+                    {
+                        /* no reachable-root candidate: keep best-rssi as fallback */
+                        fallback_rssi = rssi;
+                        fallback_id = (m + 1);
                     }
                 }
                 hop_1++;
-            }   
-            if((father_id == UNASSIGNED_NODE_ID) && (markId != UNASSIGNED_NODE_ID))
-            {
-                father_id = markId;
             }
-            
+            if (father_id == UNASSIGNED_NODE_ID)
+            {
+                father_id = fallback_id;  /* no reachable candidate, best-rssi fallback */
+                plLog(INF, "MeshSync: select_father fallback id=%d (no reachable-root cand)\n", father_id);
+            }
+            else
+            {
+                plLog(INF, "MeshSync: select_father id=%d clock_rank=%d rssi=%d\n",
+                      father_id, best_rank, best_rssi);
+            }
+
             return  father_id;
         }
     }
@@ -1024,13 +1062,40 @@ do \
     /// </summary>
     /// <param name=""></param>
     u8 search_count = 0;
+    /* multi-hop: smallest online node id (bit0=node1); 0 = no online node known */
+    static u8 get_min_online_node_id(void)
+    {
+        u32 hb = get_topology()->heartbeat;
+        for (u8 i = 1; i <= MAX_NODE_NUM; i++)
+        {
+            if (hb & (1UL << (i - 1)))
+                return i;
+        }
+        return 0;
+    }
     void nw_node_search_expire(void)
     {       
 #ifdef PC_TEST	
         u8 ownNodeId = get_own_node_id();
 #endif
+        u8 myId = get_own_node_id();
+        u8 minOnline = get_min_online_node_id();
+        u8 confirmRounds = (minOnline == 0) ? myId : ROOT_RESEL_CONFIRM;
+
+        /* re-election uses a shorter search round (1 superframe = 320ms) for a fast confirm window */
+        node_search_w_time_dura = ROOT_RESEL_SEARCH_DURA;
+
+        /* not the smallest online node: defer, keep searching */
+        if ((minOnline != 0) && (minOnline < myId))
+        {
+            plLog(INF, "MeshSync: root resel defer minOnline=%d myId=%d\n", minOnline, myId);
+            nw_st = NW_L1C_READY;
+            start_find_net(ALL_NODES_LOST);
+            return;
+        }
+
         // static u8 toCnt = 0;
-        if (search_count++ < 10)
+        if (search_count++ < confirmRounds)
         {
 #ifdef PC_TEST
             if(   ((default_nw_type == NW_D2D) || (default_nw_type == NW_STAR)  || (default_nw_type == NW_MESH) || (default_nw_type == NW_MESH_D2D)) 
@@ -1039,8 +1104,8 @@ do \
                 search_count = 0;
             }
 #else
-            if (has_join_network == FALSE)
-                search_count = 0;
+            /* multi-hop root re-election: keep accumulating search_count for the
+               confirm window; only the min online node self-elects after it. */
 #endif
 
             //and then start finding network
@@ -1092,10 +1157,56 @@ do \
             calcNextMomentOfSysClkAdj(0);     //recalc next adjustment time
             //call the API to initialize the central node.
 #else
-extern void SoftwareReset(void);
-			plLog(INF, "start to reset module");
-			SoftwareReset();
+            /* multi-hop root re-election: the min online node self-elects as the new root. */
+            plLog(INF, "MeshSync: root resel node %d self-elects as root\n", myId);
+            rootNodeId = myId;
+            deactive_all_nw_timers();   /* stop search timers + set nw_st = NW_L1C_READY */
+            count = 0;
+            centra_node_init();
+            #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC)
+            if((default_nw_type != NW_D2D) && (default_nw_type != NW_STAR))
+            {
+#ifdef DYNAMIC_SF_ALLOC
+                nw_resource_grant_init(max_node_cnt);
+#else
+                nw_sf_schdl_table_calc(max_node_cnt);
+                if(default_nw_type != NW_MESH_D2D)
+                {
+                    nw_tx_rx_sf_schdl(0, RF_NUM_IN_REGION, 1);
+                }
 #endif
+            }
+            #endif
+            create_network();
+            calcNextMomentOfSysClkAdj(0);
+#endif
+        }
+    }
+
+    /* multi-hop: dual-root resolution — if I'm root and a smaller node is also root, downgrade myself */
+    void nw_dual_root_resolve(void)
+    {
+        u8 myId = get_own_node_id();
+        topo_t* topoPtr = get_topology();
+
+        /* only a real root (in NW_CENTRAL_SENDING_BEACON, set by create_network())
+           participates in dual-root resolution.  Do NOT use role==CENTRA_NODE here:
+           CENTRA_NODE is 0x00, so a still-joining node's zero-initialized role
+           would be mistaken for a root and falsely downgrade. */
+        if (nw_st != NW_CENTRAL_SENDING_BEACON)
+            return;
+
+        for (u8 k = 1; k < myId; k++)
+        {
+            if ((topoPtr->role[k - 1] == CENTRA_NODE) && (topoPtr->heartbeat & (1UL << (k - 1))))
+            {
+                plLog(INF, "MeshSync: dual root self(%d) downgrades, other root=%d\n", myId, k);
+                set_own_node_role(LEAF_NODE);
+                rootNodeId = k;
+                nw_st = NW_L1C_READY;
+                start_find_net(ALL_NODES_LOST);
+                return;
+            }
         }
     }
 
@@ -1197,6 +1308,16 @@ extern void SoftwareReset(void);
     void    nw_nodeinfo_recv_hdl(L1C_NW_NODE_INFO_MSG_S* msgbody)
     {
         plLog(INF, "nodeifo nw_st %d %d %d \r\n",nw_st,msgbody->cs_type, msgbody->nodenum);
+        {
+            char ids[96] = {0};
+            int off = 0;
+            for (u8 i = 0; i < msgbody->nodenum && off < 80; i++)
+            {
+                off += sprintf(&ids[off], "%d,", msgbody->node[i].sfn_nodeid);
+            }
+            plLog(INF, "MeshSync: nodeinfo nodenum=%d cs_type=%d nodes=[%s]\n",
+                  msgbody->nodenum, msgbody->cs_type, ids);
+        }
         //only for fast search
         if(msgbody->cs_type==0 && msgbody->nodenum==0)
         {
@@ -1289,7 +1410,6 @@ extern void SoftwareReset(void);
         nwSduIndMsg_t* body = (nwSduIndMsg_t*)sduPtr;
         u8 bea_id = (u8)body->stMacRxhdr.srcID;
         void* bea_mon = NULL;
-
 #ifdef ANTI_INTERFERE
 			static u32 expect_fn = 0xffff;
 			static u32 total_beacon_recvs = 0;
@@ -1928,7 +2048,6 @@ extern void SoftwareReset(void);
 #ifndef DYN_SF_SCHDL
         u8 idx = (rf / RF_NUM_IN_REGION);
         /*! Do pre-assignment in every schedule region.*/
-		plLog(INF,"FIDBG nwType:%d rf:%d sf:%d nw_st:%d\r\n",default_nw_type,rf,sf,nw_st);
         if ((rf % RF_NUM_IN_REGION == 0) && (sf == 0) && (nw_st > NW_START_NODE_DETECT))
         {
             // FIDBG: dump the FI activation gates once per region
@@ -1990,6 +2109,7 @@ extern void SoftwareReset(void);
                     if(nw_st != NW_W_JOIN_IN_NW_CNF)
                         nw_st = NW_W_UPDATE_RECV_WIN;
                     plLog(INF,"msg3 is sent! \r\n");
+                    plLog(INF, "MeshSync: send msg3 father=%d\n", appointed_fater_id);
                     NW_RUN_TIMER(w_join_nw_cnf_tmr, w_join_cnf_time_dura);					
                 }
                 else
@@ -2012,11 +2132,12 @@ extern void SoftwareReset(void);
         {
             update_rcvWindow_rcvMsg2();
             nw_st = NW_BE_RUNNING;  
+            plLog(INF, "MeshSync: join success father=%d txTaAdj=%d layer=%d\n",
+                  get_own_father_node(), get_local_node_infos()->txTaAdj, get_local_node_infos()->layer);
             join_in_nw_succ();
             estab_router(topoPtr->connectMap, myNodeId);  // establish route table
         }
-        
-        plLog(INF, "done_sf st(nwType:%d) %d sf %d rf %d, isNwSysClkAdjFrame %d,Nmax_node_cnt:%u:myNodeId:%u\r\n",default_nw_type, nw_st,sf,c_rf,isNwSysClkAdjFrame(),max_node_cnt,myNodeId);
+		plLog(INF, "done_sf st(nwType:%d) %d sf %d rf %d, isNwSysClkAdjFrame %d,Nmax_node_cnt:%u:myNodeId:%u\r\n",default_nw_type, nw_st,sf,c_rf,isNwSysClkAdjFrame(),max_node_cnt,myNodeId);	
         /*! To do global TA adjustment. */  
         //under DL_SYNC stauts except either the node is just on selecting father  or just receving MSG2 frame.
         //and under DL_UL_SYNC time, node should dispose global TA adjustment at sf7.
@@ -2184,7 +2305,7 @@ extern void SoftwareReset(void);
 #endif		
 #ifndef ANTI_INTERFERE
         localNodeInfos_t *pLocalNodeInfo = get_local_node_infos();
-        if(ownNodeId == 1)
+        if(ownNodeId == rootNodeId)
         {
             deactive_all_nw_timers();
             l1c.carrier_freq = pLocalNodeInfo->freqBand;
@@ -2376,7 +2497,7 @@ extern void SoftwareReset(void);
 		{
 			return PS_READY;
 		}	
-		if(id ==1 )//master side
+		if(id == rootNodeId)//master side
 		{	
 			u32 map = get_own_connectMap(1);
 			if((status == NW_CENTRAL_SENDING_BEACON) && (map>0))

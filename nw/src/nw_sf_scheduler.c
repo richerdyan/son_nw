@@ -17,6 +17,8 @@
  ****************************************************************************************
  */
 #include "nw_sf_scheduler.h"
+#include "nw_resource_grant.h"
+#include "nw_buffer.h"
 #include "pl_log.h"
 #include "psinterface.h"
 #include "beacon.h"
@@ -305,41 +307,33 @@ void nw_calc_byte_num_in_2sf_base_mcs(void)
     u8 prbNum = prbT[bw];
     u8 firstSfType = PHY_SF_TYPE_7;
     u8 lastSfType = PHY_SF_TYPE_2;
-    u8 beaconSf1Type = PHY_SF_TYPE_1;
     u32 firstSfSize = 0;
     u32 lastSfSize = 0;
     u32 beaconSfSize = 0;
-    u32 beaconSf1Size = 0;
-
 
     switch(gapType)
     {
         case 2:  //2 
-            lastSfType    = PHY_SF_TYPE_4;
-            beaconSf1Type = PHY_SF_TYPE_3;
+            lastSfType = PHY_SF_TYPE_4;
             break;
         case 3:  // = 6 
-            lastSfType    = PHY_SF_TYPE_6;
-            beaconSf1Type = PHY_SF_TYPE_5;
+            lastSfType = PHY_SF_TYPE_6;
             break;
         case 1: // = 1
         default:
-            lastSfType    = PHY_SF_TYPE_2;
-            beaconSf1Type = PHY_SF_TYPE_1;
+            lastSfType = PHY_SF_TYPE_2;
             break;      
     }   
     
     
-    for (i = 0;i < 29;i++)//YXP (mcs 29)
+    for (i = 0;i < 29;i++)
     {
-        firstSfSize   = getMaxTbsize(prbNum, firstSfType, i, prbNum);
-        lastSfSize    = getMaxTbsize(prbNum, lastSfType, i, prbNum);
-        beaconSfSize  = getMaxTbsize(prbNum - 12, firstSfType, i, prbNum);  //align with l1c, ssb used 12 prb
-        beaconSf1Size = getMaxTbsize(prbNum, beaconSf1Type, i, prbNum);
+        firstSfSize = getMaxTbsize(prbNum, firstSfType, i, prbNum);
+        lastSfSize = getMaxTbsize(prbNum, lastSfType, i, prbNum);
+        beaconSfSize = getMaxTbsize(prbNum - 12, firstSfType, i, prbNum);  //align with l1c, ssb used 12 prb
         
         byteNumOf2Sfs[0][i] = firstSfSize + lastSfSize;  //byte
-        //byteNumOf2Sfs[1][i] = beaconSfSize + lastSfSize;  //byte in sf0+sf1
-        byteNumOf2Sfs[1][i] = beaconSfSize + beaconSf1Size;  //byte in sf0+sf1  //YXP
+        byteNumOf2Sfs[1][i] = beaconSfSize + lastSfSize;  //byte in sf0+sf1
         byteNumOfSf0[i] = beaconSfSize;  //byte in sf0
         byteNumOfSf1[i] = lastSfSize;  //byte in sf1
     }   
@@ -381,6 +375,60 @@ u32 nw_sf_get_byte_num_of_2sfs(u8 mcs)
     return byteNumOf2Sfs[0][mcs];
 }
 
+/* TBS of a single SF1 control subframe (the FI / ARQ feedback carrier).
+ * Same source as L1C: getMaxTbsize() with the single-subframe structure of the
+ * current gap configuration.  Used to decide whether the FI cell still has
+ * room for an ARQ feedback SDU or a dedicated feedback cell is required. */
+u32 nw_sf_get_ctrl_tb_bytes(u8 mcs)
+{
+    localNodeInfos_t* pLocalNodeInfo = get_local_node_infos();
+    u8 prbNum;
+    u8 sfType;
+
+    if (nw_sf_schdl_init_flag == 0)
+    {
+        nw_calc_byte_num_in_2sf_base_mcs();
+        nw_sf_schdl_init_flag = 1;
+    }
+    if ((pLocalNodeInfo->bw > 2) || (mcs >= 29))
+    {
+        return 0;
+    }
+    prbNum = prbT[pLocalNodeInfo->bw];
+    switch (pLocalNodeInfo->gapType)
+    {
+        case 2:  sfType = PHY_SF_TYPE_3; break;
+        case 3:  sfType = PHY_SF_TYPE_5; break;
+        default: sfType = PHY_SF_TYPE_1; break;
+    }
+    return getMaxTbsize(prbNum, sfType, mcs, prbNum);
+}
+
+#define RG_MCS_FALLBACK      (4)
+#define RG_MCS_ALLOC_MARGIN  (1)
+#if (RG_MCS_FALLBACK > 28)
+#error "RG_MCS_FALLBACK must be <= 28"
+#endif
+/* Allocation-side link MCS: same source as L1C (getMaxMcsSnr), minus one step
+ * margin so the grant covers BLER/retransmission. Conservative fallback when
+ * the peer has no measurement yet (snr==0) or is not a 1-hop neighbour. */
+u8 nw_rg_link_alloc_mcs(u8 peerNodeId)
+{
+    u8 mcs;
+
+    if((peerNodeId == 0) || (peerNodeId > MAX_NODE_NUM)){
+        return RG_MCS_FALLBACK;
+    }
+    if((get_neighbour_list()->nListFor1HopMap & (1UL << (peerNodeId - 1))) == 0){
+        return RG_MCS_FALLBACK;
+    }
+
+    mcs = getMaxMcsSnr(1, peerNodeId);
+    if(mcs <= RG_MCS_ALLOC_MARGIN){
+        return RG_MCS_FALLBACK;
+    }
+    return (u8)(mcs - RG_MCS_ALLOC_MARGIN);
+}
 
 
 /**
@@ -3846,25 +3894,69 @@ void nw_data_demand_req_hdl(TX_NW_DATA_BYTE_DEMAND_MSG_S * msgbody)
         }
         else
         {
-            plLog(INF,"FIDBG data_demand: nodeId:%d, req size: %ld \n",nodeId, reqPtr->byteNum);
-            /*! it is a increment byte num. */
-            if (reqPtr->type == 0)   
+            if(reqPtr->type != 2)
+            {
+                plLog(INF,"FIDBG data_demand: nodeId:%d, req size: %ld \n",nodeId, reqPtr->byteNum);
+            }
+            /*! 0: incremental, 1: total, 2: status sync (byteNum is ignored) */
+            if (reqPtr->type == 0)
             {
                 demandPtr->tatalDemandDataByteNum += reqPtr->byteNum;    ///< add this increment num 
             }
-            /*! it is a total num. */
-            else     
+            else if(reqPtr->type == 1)
             {
                 demandPtr->tatalDemandDataByteNum = reqPtr->byteNum;    ///< update the total num
             }
 
+            /*! ARQ feedback demand is kept in a separate accumulator: it is a
+                control-plane need (SF1 control cells), not data bytes.  It must
+                never be divided by bytes-per-RU again, otherwise 14 B of
+                feedback turns into one whole data RU. */
+            demandPtr->tatalArqDemandByteNum += reqPtr->arqByteNum;
+            if (demandPtr->tatalArqDemandByteNum > 0xFFFF)
+            {
+                demandPtr->tatalArqDemandByteNum = 0xFFFF;
+            }
+            demandPtr->amWinUsed = reqPtr->amWinUsed;
+            if (reqPtr->arqByteNum > 0)
+            {
+                demandPtr->amActive = 1;
+                demandPtr->fbHoldCnt = NW_RG_FB_HOLD_PERIODS;
+            }
+
             /*! to record max retx times for prior schedule. */
             demandPtr->has_retx_cnt = (demandPtr->has_retx_cnt > reqPtr->retxNum) ? demandPtr->has_retx_cnt : reqPtr->retxNum;
-            plLog(INF,"FIDBG data_demand: nodeId:%d,req size:%ld,totDemandByte:%ld \n",nodeId, reqPtr->byteNum, demandPtr->tatalDemandDataByteNum);
+
+            /* No AM window + no fresh data/retx in this report: the MAC's
+               pending lists are the authoritative backlog.  Clear demand that
+               was left behind by a finished service (e.g. a node that was the
+               sender in the previous test and is now the receiver) without a
+               reboot.  type=2 is the periodic 80 ms status sync. */
+            if((reqPtr->amWinUsed == 0) &&
+               ((reqPtr->type == 2) ||
+                ((reqPtr->byteNum == 0) && (reqPtr->retxNum == 0))))
+            {
+                u32 oldDemand = demandPtr->tatalDemandDataByteNum;
+                demandPtr->tatalDemandDataByteNum = reqPtr->pendingDataBytes;
+                demandPtr->has_retx_cnt = 0;
+                if(oldDemand != demandPtr->tatalDemandDataByteNum)
+                {
+                    plLog(INF,"FIDBG demand sync: nodeId:%d, amWin:%u, pending:%lu, oldDemand:%lu, newDemand:%lu \r\n",
+                        nodeId, reqPtr->amWinUsed, reqPtr->pendingDataBytes,
+                        oldDemand, demandPtr->tatalDemandDataByteNum);
+                }
+            }
+
+            if(reqPtr->type != 2)
+            {
+                plLog(INF,"FIDBG data_demand: nodeId:%d,req size:%ld,arq:%d,amWin:%d,retx:%d,pending:%lu,type:%d,totDemandByte:%ld \n",
+                    nodeId, reqPtr->byteNum, reqPtr->arqByteNum, reqPtr->amWinUsed, reqPtr->retxNum,
+                    reqPtr->pendingDataBytes, reqPtr->type, demandPtr->tatalDemandDataByteNum);
+            }
 
 #ifdef DYNAMIC_SF_ALLOC
             {
-                u8 mcs = getMaxMcsSnr(1, nodeId);
+                u8 mcs = nw_rg_link_alloc_mcs((u8)nodeId);
                 u32 byteNumOf2Sf = nw_sf_get_byte_num_of_2sfs(mcs);
                 u32 ruCnt;
                 if (byteNumOf2Sf == 0)
@@ -5559,6 +5651,21 @@ void nw_dynamic_slot_rx_bitmap(u8 srcNodeId, u32 *bitmapIn, u8 rfNum)
  *
  ****************************************************************************************
  */
+/* While a father has a join-confirm SDU waiting in the control queue, expose
+ * its own SF1 control cells as general control cells (instead of the
+ * unarmed/ARQ-only fallback).  Otherwise the confirm can be stuck forever
+ * when the 80 ms FI scheduler has not armed a resource-grant FI cell yet
+ * (initial join / access phase).  The raw schedule is left untouched so the
+ * FI/ARQ role markers are not modified; only the copy returned to L1C is
+ * overridden. */
+static u8 nw_join_confirm_ctrl_pending(void)
+{
+    tx_mac_buff_t *buff;
+
+    GET_TX_QUE_ARRY(NW_JOIN_IN_NW_CONFIRM, buff);
+    return (buff != TX_NULL) && (buff->valid != 0);
+}
+
 void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 {
     topo_t *topoPtr = get_topology();
@@ -5569,16 +5676,24 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 
     sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
     sf_schdl_t* ptr = sf_schdl;
-
-    return;//YXP 
-
+    ptr->ctrlKind = sfSchdlPtr[rfIdx][sfIdx].ctrlKind;
+	
+	//ptr =  &(get_local_node_infos()->sfAssignMap[rfIdx][sfIdx]);//YXP for DYNAMIC_SF_ALLOC
+    //plLog(INF, "schdl(infos): default_nw_type:%d rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", default_nw_type,rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
+    //return;
     if (peak_test == 0)
     {
 		if(default_nw_type == NW_MESH_D2D)
 		{
 	        u8 targetNodeId = ((myNodeId == 1)? 2 : 1);
 		    /*! Though the sf is allocated to self, no data needs to tx. */
-		    if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) && (!(connectMap & (1L<<(targetNodeId-1)))))
+		    if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) &&
+		        (sfSchdlPtr[rfIdx][sfIdx].nodeId == 0xff))
+		    {
+		        ptr->action = SF_AGC_DMRS_TX;
+		        ptr->nodeId = INVALID_NODE_ID;
+		    }
+		    else if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) && (!(connectMap & (1L<<(targetNodeId-1)))))
 		    {
 		        ptr->action = SF_AGC_DMRS_TX;  //no action
 		        ptr->nodeId = INVALID_NODE_ID;  //clear
@@ -5632,8 +5747,6 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 			return;
 	   }
 
-
-
 	    /*! Though the sf is allocated to self, no data needs to tx. */
 	    if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) && (sfSchdlPtr[rfIdx][sfIdx].nodeId == 0xff))
 	    {
@@ -5671,6 +5784,7 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 	        ptr->action = sfSchdlPtr[rfIdx][sfIdx].action;
 	        ptr->nodeId = sfSchdlPtr[rfIdx][sfIdx].nodeId;
 	    }
+
 	    else 
 	    {
 	        ptr->action = sfSchdlPtr[rfIdx][sfIdx].action; 
@@ -5801,11 +5915,93 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
         }
     }//end of peak_test
 #endif
-    plLog(INF, "schdl(w/o interf ): rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
+
+#ifdef DYNAMIC_SF_ALLOC
+	   /*SF_RX_DATA on the
+	       receiving side, which makes L1C derive DATA_SUBFRAME (data DCI).
+	       The PDU carried there is a CONTROL PDU (FI, MSG2, ...), so it must
+	       be decoded with the control DCI format.  Present every control
+	       column receive cell as SF_RX_BEACON (BEACON_SUBFRAME -> control
+	       DCI), for every sender.  One subframe has exactly one action: when
+	       FI and MSG2 are packed into the same control PDU, this single
+	       action is what allows MAC to demux both SDUs by type after one
+	       decode.  Only the returned value changes; the table keeps
+	       SF_RX_DATA (the father's TX action is in the father's own table). */
+	    if ((ptr->action == SF_RX_DATA)
+	        && (sfIdx >= NW_MESH_SF0_NUM)
+	        && (sfIdx <  (NW_MESH_SF0_NUM + get_local_node_infos()->ctrlSfConf + 1)))
+	    {
+	        ptr->action = SF_RX_BEACON;
+	    }
+         /* Access-phase receiver gating (AGC protection).
+	       Every received subframe is used by the PHY to update AGC for the
+	       following subframes; opening the receiver on a subframe with no
+	       useful signal corrupts AGC and breaks the next receptions.
+	       Therefore, while the slave is joining:
+	         - before MSG3 (W_ACCESS_TIMING / W_UPDATE_RECV_WIN):
+	             father beacon only;
+	         - after MSG3 (W_JOIN_IN_NW_CNF):
+	             father beacon + the father control cell that may carry MSG2;
+	         - from W_UPDATE_RECV_WIN_MSG2 (MSG2 received) on:
+	             normal configuration resumes.
+	       Only RX actions are gated; TX actions are left untouched. */
+	    if ((nw_st == NW_W_ACCESS_TIMING) || (nw_st == NW_W_UPDATE_RECV_WIN)
+	        || (nw_st == NW_W_JOIN_IN_NW_CNF))
+	    {
+	        extern u8 appointed_fater_id;   /* selected father during access */
+	        u8 father  = appointed_fater_id;
+	        u8 ctrlEnd = (u8)(NW_MESH_SF0_NUM + get_local_node_infos()->ctrlSfConf + 1);
+	        u8 isFatherBeacon;
+	        u8 isMsg2Cell;
+
+	        /* fatherNodeId is only stored by nw_join_nw_conf_recv_hdl() when
+	           MSG2 is received (and may still be a stale previous father);
+	           during the whole access phase the authoritative father is
+	           appointed_fater_id.  Using fatherNodeId alone gates EVERYTHING
+	           off (including the father beacon and the MSG2 cell) and the
+	           slave would never receive MSG2 again. */
+	        if (father == 0)
+	        {
+	            father = get_local_node_infos()->fatherNodeId;
+	        }
+	        isFatherBeacon = (father != 0) && (sfIdx < NW_MESH_SF0_NUM)
+	                       && (ptr->nodeId == father);
+	        isMsg2Cell     = (father != 0) && (nw_st == NW_W_JOIN_IN_NW_CNF)
+	                       && (sfIdx >= NW_MESH_SF0_NUM) && (sfIdx < ctrlEnd)
+	                       && (ptr->nodeId == father);
+
+	        if ((isFatherBeacon == 0) && (isMsg2Cell == 0)
+	            && ((ptr->action == SF_RX_DATA) || (ptr->action == SF_RX_BEACON)
+	                || (ptr->action == SF_DETECT_PSS)))
+	        {
+	            ptr->action = SF_NO_ACTION;
+	        }
+	    }
+#endif
+
+    /* Join-confirm rescue: a father must be able to send MSG2 while the
+       normal 80 ms FI scheduler has not armed its resource control cells
+       (e.g. initial join/access).  Expose own SF1 control opportunities as
+       general control cells while the confirm SDU is waiting.  Restrict to
+       SF1 so data SFs marked nodeId=0xff are never touched. */
+    if ((sfIdx == NW_MESH_SF0_NUM) &&
+        (((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) &&
+          (sfSchdlPtr[rfIdx][sfIdx].nodeId == 0xff)) ||
+         ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_CTRL_DATA) &&
+          (sfSchdlPtr[rfIdx][sfIdx].ctrlKind != 0))) &&
+        nw_join_confirm_ctrl_pending())
+    {
+        ptr->action = SF_TX_CTRL_DATA;
+        ptr->nodeId = 0xff;
+        ptr->ctrlKind = 2;
+        plLog(INF, "FIDBG join ctrl expose: rf.sf=%u.%u action=7\r\n",
+            rfIdx, sfIdx);
+    }
+
+    //plLog(INF, "schdl(infol): rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
+    plLog(INF, "schdl(infosa): default_nw_type:%d rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", default_nw_type,rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
+    
 }
-
-
-
 
 
 /**
@@ -5828,6 +6024,7 @@ void nw_get_sf_schdl_infos_with_interfer_opt(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_s
     u32 oneHopMap = nListPtr->nListFor1HopMap;
     u8 myNodeId = get_own_node_id();
     sf_schdl_t* ptr = sf_schdl;
+    ptr->ctrlKind = sfSchdlPtr[rfIdx][sfIdx].ctrlKind;
     static u8 lastflag = 0;
   
 
@@ -6178,7 +6375,7 @@ void nw_get_sf_schdl_infos_with_interfer_opt(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_s
         }
     }//end of peak_test
 #endif
-    plLog(INF, "schdl(interf_opt) rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
+    plLog(INF, "schdl: rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
 }
 #else
 
@@ -6193,6 +6390,7 @@ void nw_get_sf_schdl_infos_with_interfer(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_schdl
 
     sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
     sf_schdl_t* ptr = sf_schdl;
+    ptr->ctrlKind = sfSchdlPtr[rfIdx][sfIdx].ctrlKind;
 
     if(peak_test == 0)
     {
@@ -6610,7 +6808,7 @@ void nw_get_sf_schdl_infos_with_interfer(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_schdl
         }
     }//end of peak_test
 #endif
-    plLog(INF, "sschdl(interf) rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
+    plLog(INF, "schdl: rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
 }
 #endif
 
@@ -6680,18 +6878,28 @@ void nw_data_tx_finish_hdl(TX_NW_DATA_BYTE_TX_FINISH_MSG_S* msgBody)
     }
     else if(ptr->dataType == 0)  //data tx
     {
+        /* Subtract only the data SDU bytes.  The PDU may additionally carry an
+           ARQ feedback SDU (and MAC headers); those bytes were never part of
+           the data demand, so using the whole PDU size here would under-demand
+           every AM PDU by the feedback size. */
+        u16 usedByte = ptr->dataByteNum;
+        if(!ptr->dataByteValid)
+        {
+            /* legacy producer: only the whole-PDU size is known */
+            usedByte = ptr->byteNum;
+        }
         /*! update data demand infos when L1C has called txmac to tx. */
         demandPtr[nodeId - 1].has_txed_sf_cnt += 1;    //update all allocation tx sf that has been schedule in super frame
-        if (demandPtr[nodeId - 1].tatalDemandDataByteNum > ptr->byteNum)  //update data byte number)
+        if (demandPtr[nodeId - 1].tatalDemandDataByteNum > usedByte)  //update data byte number)
         {
-            demandPtr[nodeId - 1].tatalDemandDataByteNum -= ptr->byteNum;  //update data byte number
+            demandPtr[nodeId - 1].tatalDemandDataByteNum -= usedByte;  //update data byte number
         }
         else
         {
             demandPtr[nodeId - 1].tatalDemandDataByteNum = 0;  //update data byte number
         }
         demandPtr[nodeId - 1].has_retx_cnt = 0;
-        plLog(TRC,"nodeId: %d, rf.sf:%u.%u, Data fin size: %d, surplus size: %ld \n ", nodeId,rfIdx,sfIdx,ptr->byteNum, demandPtr[nodeId - 1].tatalDemandDataByteNum);
+        plLog(TRC,"nodeId: %d, rf.sf:%u.%u, Data fin size: %d (data %d), surplus size: %ld \n ", nodeId,rfIdx,sfIdx,ptr->byteNum,usedByte, demandPtr[nodeId - 1].tatalDemandDataByteNum);
     }
 
 #ifdef DYNAMIC_DATA_SLOT

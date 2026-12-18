@@ -531,7 +531,9 @@ typedef struct
         u8    dataType : 2;      //0, data sdu; 1: signalling sdu 
         u8    rf;               //radio frame idx
         u8    sf;               //subframe idx
-        u16   byteNum;          ///< number of byte
+        u16   byteNum;          ///< number of byte (whole PDU)
+        u16   dataByteNum;      ///< data SDU bytes in this PDU, ARQ feedback excluded
+        u8    dataByteValid;    ///< 1: dataByteNum is valid (MAC filled it); 0: use byteNum
 }TX_NW_DATA_BYTE_TX_FINISH_MSG_S;
 #if 0
 /*this struct is for message L1C_RX_SF_RX_IND*/
@@ -727,6 +729,9 @@ typedef struct
 #endif
     u8      acc_node_addr[MAC_ADDR_LEN];
     s16     ta;
+    s16     father_ta_adj;      /* multi-hop sync: father's cumulated TA to centra */
+    u8      father_clock_rank;  /* multi-hop sync: father's hop count to root */
+    u8      reserve2;
 	u32     rand_value;
 	u32     master_clk;
 	u32     offset;
@@ -1016,7 +1021,11 @@ typedef struct
     u8    dstNodeId;              ///< destination node Id
     u8    type;                   ///< 0: incremental ; 1: total, indicate that previous request should be discarded. 
     u16   retxNum;                ///< number of retrans
-    u32   byteNum;                ///< number of byte
+    u32   byteNum;                ///< data bytes (AM new/retx + UM), ARQ feedback excluded
+    u16   arqByteNum;             ///< pending ARQ feedback bytes (control-plane demand)
+    u8    amWinUsed;              ///< AM TX window occupancy in SDUs (0 if no AM link)
+    u8    reserved;               ///< keep 4-byte alignment
+    u32   pendingDataBytes;       ///< current unsent data bytes (AM/UM pending lists), for demand resync
 }byte_request_t;
 
 typedef struct
@@ -1227,5 +1236,4 @@ int dealloc_ps_msgbody(void** ppmsgbody);
 int ps_SendMsg(u16 src, u16 msgID, u16 dst, u32* msgBodyPtr, u16 len);
 BOOL generic_u32_tracker(ValueChangeTracker* vct, ...);
 #endif
-
 
