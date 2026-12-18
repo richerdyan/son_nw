@@ -470,7 +470,7 @@ extern void setLogRefTimestamp(u32 clock_master);
                 //construct message to L1C
                 //msg_head_struct_t* msg = NW_MALLOC(sizeof(msg_head_struct_t));
                 plLog(INF, "ready to update TA\r\n");
-				plLog(INF, "receive conf_msg rand_value:%d,TA:%d,log clock changed,old:%d,master_clk:%d", msgbody->rand_value,msgbody->ta,getLogRefTimestamp(),msgbody->master_clk);
+				plLog(INF, "receive conf_msg rand_value(JOIN_CNF):%d,TA:%d,log clock changed,old:%d,master_clk:%d", msgbody->rand_value,msgbody->ta,getLogRefTimestamp(),msgbody->master_clk);
 
                 setLogRefTimestamp(msgbody->master_clk + msgbody->offset);
                 
@@ -2016,7 +2016,7 @@ extern void SoftwareReset(void);
             estab_router(topoPtr->connectMap, myNodeId);  // establish route table
         }
         
-        plLog(INF, "done_sf st  %d sf %d rf %d, isNwSysClkAdjFrame %d,Nmax_node_cnt:%u:myNodeId:%u\r\n", nw_st,sf,c_rf,isNwSysClkAdjFrame(),max_node_cnt,myNodeId);
+        plLog(INF, "done_sf st(nwType:%d) %d sf %d rf %d, isNwSysClkAdjFrame %d,Nmax_node_cnt:%u:myNodeId:%u\r\n",default_nw_type, nw_st,sf,c_rf,isNwSysClkAdjFrame(),max_node_cnt,myNodeId);
         /*! To do global TA adjustment. */  
         //under DL_SYNC stauts except either the node is just on selecting father  or just receving MSG2 frame.
         //and under DL_UL_SYNC time, node should dispose global TA adjustment at sf7.

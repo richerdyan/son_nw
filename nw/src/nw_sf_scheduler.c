@@ -305,33 +305,41 @@ void nw_calc_byte_num_in_2sf_base_mcs(void)
     u8 prbNum = prbT[bw];
     u8 firstSfType = PHY_SF_TYPE_7;
     u8 lastSfType = PHY_SF_TYPE_2;
+    u8 beaconSf1Type = PHY_SF_TYPE_1;
     u32 firstSfSize = 0;
     u32 lastSfSize = 0;
     u32 beaconSfSize = 0;
+    u32 beaconSf1Size = 0;
+
 
     switch(gapType)
     {
         case 2:  //2 
-            lastSfType = PHY_SF_TYPE_4;
+            lastSfType    = PHY_SF_TYPE_4;
+            beaconSf1Type = PHY_SF_TYPE_3;
             break;
         case 3:  // = 6 
-            lastSfType = PHY_SF_TYPE_6;
+            lastSfType    = PHY_SF_TYPE_6;
+            beaconSf1Type = PHY_SF_TYPE_5;
             break;
         case 1: // = 1
         default:
-            lastSfType = PHY_SF_TYPE_2;
+            lastSfType    = PHY_SF_TYPE_2;
+            beaconSf1Type = PHY_SF_TYPE_1;
             break;      
     }   
     
     
-    for (i = 0;i < 29;i++)
+    for (i = 0;i < 29;i++)//YXP (mcs 29)
     {
-        firstSfSize = getMaxTbsize(prbNum, firstSfType, i, prbNum);
-        lastSfSize = getMaxTbsize(prbNum, lastSfType, i, prbNum);
-        beaconSfSize = getMaxTbsize(prbNum - 12, firstSfType, i, prbNum);  //align with l1c, ssb used 12 prb
+        firstSfSize   = getMaxTbsize(prbNum, firstSfType, i, prbNum);
+        lastSfSize    = getMaxTbsize(prbNum, lastSfType, i, prbNum);
+        beaconSfSize  = getMaxTbsize(prbNum - 12, firstSfType, i, prbNum);  //align with l1c, ssb used 12 prb
+        beaconSf1Size = getMaxTbsize(prbNum, beaconSf1Type, i, prbNum);
         
         byteNumOf2Sfs[0][i] = firstSfSize + lastSfSize;  //byte
-        byteNumOf2Sfs[1][i] = beaconSfSize + lastSfSize;  //byte in sf0+sf1
+        //byteNumOf2Sfs[1][i] = beaconSfSize + lastSfSize;  //byte in sf0+sf1
+        byteNumOf2Sfs[1][i] = beaconSfSize + beaconSf1Size;  //byte in sf0+sf1  //YXP
         byteNumOfSf0[i] = beaconSfSize;  //byte in sf0
         byteNumOfSf1[i] = lastSfSize;  //byte in sf1
     }   
@@ -5562,6 +5570,8 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
     sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
     sf_schdl_t* ptr = sf_schdl;
 
+    return;//YXP 
+
     if (peak_test == 0)
     {
 		if(default_nw_type == NW_MESH_D2D)
@@ -5791,7 +5801,7 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
         }
     }//end of peak_test
 #endif
-    plLog(TRC, "schdl: rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
+    plLog(INF, "schdl(w/o interf ): rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
 }
 
 
@@ -5991,7 +6001,7 @@ void nw_get_sf_schdl_infos_with_interfer_opt(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_s
             
             if((rfIdx == 31) && (sfIdx==8))
             {
-			    plLog(TRC, "ANTI: schdl: spf.rf.sf:%d.%d.%d,action:%d,targetId:%d,intfAdjParaFlag:%d, idxOfIntfAdj:%d \r\n", supfIdx,rfIdx,sfIdx,ptr->action,ptr->nodeId,intfParamInfos.intfAdjParaFlag,intfParamInfos.idxOfIntfAdj);
+			    plLog(INF, "ANTI: schdl: spf.rf.sf:%d.%d.%d,action:%d,targetId:%d,intfAdjParaFlag:%d, idxOfIntfAdj:%d \r\n", supfIdx,rfIdx,sfIdx,ptr->action,ptr->nodeId,intfParamInfos.intfAdjParaFlag,intfParamInfos.idxOfIntfAdj);
             }
 
             plLog(INF, "After: schdl: rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d, 1Map:0x%x, CMap:0x%x \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType, oneHopMap, connectMap);
@@ -6168,7 +6178,7 @@ void nw_get_sf_schdl_infos_with_interfer_opt(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_s
         }
     }//end of peak_test
 #endif
-    plLog(TRC, "schdl: rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
+    plLog(INF, "schdl(interf_opt) rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
 }
 #else
 
@@ -6426,7 +6436,7 @@ void nw_get_sf_schdl_infos_with_interfer(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_schdl
 			    plLog(ERR, "ANTI: schdl: spf.rf.sf:%d.%d.%d,action:%d,targetId:%d,intfAdjParaFlag:%d, idxOfIntfAdj:%d, measPeriod:%d \r\n", supfIdx,rfIdx,sfIdx,ptr->action,ptr->nodeId,intfParamInfos.intfAdjParaFlag,intfParamInfos.idxOfIntfAdj,measPeriod);
             }
 
-			plLog(TRC, "schdl: rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
+			plLog(INF, "schdl: rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
 			
 			return;
         }
@@ -6600,7 +6610,7 @@ void nw_get_sf_schdl_infos_with_interfer(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_schdl
         }
     }//end of peak_test
 #endif
-    plLog(TRC, "schdl: rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
+    plLog(INF, "sschdl(interf) rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
 }
 #endif
 

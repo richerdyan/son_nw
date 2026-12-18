@@ -1047,7 +1047,7 @@ void AT_Handle_appNwNodeParamConfig_excute(char *pCmdStr, u32 *pNextState)
     pParams = AT_get_int(pParams,(int*)&intPara);  //get next parameter as a int, if next parameter is not a int, pPrarams return NULL
 
     if(!isDefault){   //not default value
-        if(intPara >= 1 && intPara <= 4){  //valid nwType
+        if(intPara >= 1 && intPara <= 5){  //valid nwType
             pMsgBody->nwTypeBit = 1;
             pMsgBody->nwType    = (u8)intPara;
         }else{                             //invalid nwType

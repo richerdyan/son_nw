@@ -683,14 +683,25 @@ void nw_resource_grant_init(u8 maxNodeNum)
 
 void nw_resource_grant_fi_rx_hdl(void *msgBody)
 {
-    RX_NW_BANDWIDTH_FI_RX_IND_MSG_S *pFiMsg;
+    nwSduIndMsg_t        *pInd;
+    ctrl_msg_t           *pCtrl;
+    frameResourceInfos_t  fiLocal;
 
     if(msgBody == NULL){
         return;
     }
 
-    pFiMsg = (RX_NW_BANDWIDTH_FI_RX_IND_MSG_S *)msgBody;
-    mftdmaHandleFrameInformation(&pFiMsg->frameResourceInfos);
+    /* NW body from RX MAC is nwSduIndMsg_t: [macRxheader_t][ctrl_msg_t][payload]. */
+    pInd  = (nwSduIndMsg_t *)msgBody;
+    pCtrl = (ctrl_msg_t *)(pInd->aucData);
+    if(pCtrl->msg_type != NW_BANDWIDTH_FI)
+    {
+        plLog(WARN, "FI rx: unexpected ctrl type %d, drop\r\n", pCtrl->msg_type);
+        return;
+    }
+    memcpy(&fiLocal, pCtrl->msgbody, sizeof(fiLocal));
+
+    mftdmaHandleFrameInformation(&fiLocal);
 }
 
 void nw_resource_grant_periodic_update(void)

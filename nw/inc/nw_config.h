@@ -21,6 +21,14 @@
 
 //#define DYN_SF_SCHDL
 
+#define DYNAMIC_SF_ALLOC  //for NW_MESH
+//#define DYNAMIC_SF_ALLOC    //Dynamic RU allocation with topology-aware exposed-node reuse
+// #define DYNAMIC_SF_ALLOC_MFTDMA    //MFTDMA negotiation and direction-aware RU reuse
+/* Keep the existing FI/MAC integration under the common dynamic-allocation guard. */
+#if defined(DYNAMIC_SF_ALLOC_MFTDMA) && !defined(DYNAMIC_SF_ALLOC)
+#define DYNAMIC_SF_ALLOC
+#endif
+
 typedef enum
 {
     NW_NON                = 0x00,
@@ -34,7 +42,7 @@ typedef enum
 
 #ifndef WIN32
 #ifndef ANTI_INTERFERE
-#ifndef DEFAULT_NW_TYPE
+#ifdef DYNAMIC_SF_ALLOC  //for NW_MESH
 #define DEFAULT_NW_TYPE      (NW_MESH)
 #endif
 #else
@@ -182,14 +190,6 @@ typedef enum
 
 
 #define STATIC_SF_ALLOC 
-
-#define DYNAMIC_SF_ALLOC    //Dynamic RU allocation with topology-aware exposed-node reuse
-// #define DYNAMIC_SF_ALLOC_MFTDMA    //MFTDMA negotiation and direction-aware RU reuse
-
-/* Keep the existing FI/MAC integration under the common dynamic-allocation guard. */
-#if defined(DYNAMIC_SF_ALLOC_MFTDMA) && !defined(DYNAMIC_SF_ALLOC)
-#define DYNAMIC_SF_ALLOC
-#endif
 
 
 #endif

@@ -1523,7 +1523,7 @@ void init_tx_rx_sf_schdl(u8 sf0Num, u8 controlSubFrameNum,u8 maxNodeNum)
     nodeNumAdj = (u8)((maxNodeNum + 3)/4) * 4;  // nodeNumAdj = round(maxNodeNum/4)*4;
 
     
-    for(i = 0; i < 32; i++){
+    for(i = 0; i < 32; i++){//YXP 32: Radio Frame number
         for(j = 0; j < 10; j++){
             /*! pre-allocate beacon subframe,only the first maxNodeNum beacon will be occupied,others reserved*/
             if(j < sf0Num){
@@ -1534,7 +1534,8 @@ void init_tx_rx_sf_schdl(u8 sf0Num, u8 controlSubFrameNum,u8 maxNodeNum)
                         if(sf0Num == 1){
                             sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
                         }else{
-                            sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_LAST);
+                            //sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_LAST);
+                            sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_SINGLE);//YXP SF1 with AGC          
                         }
                         sfSchdlPtr[i][j].mcs = 6;
                     }else{                   //other node's beacon,rx
@@ -1543,17 +1544,18 @@ void init_tx_rx_sf_schdl(u8 sf0Num, u8 controlSubFrameNum,u8 maxNodeNum)
                         if(sf0Num == 1){
                             sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
                         }else{
-                            sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_LAST);
+                            //sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_LAST);
+                            sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_SINGLE);//YXP SF1 with AGC
                         }
                         sfSchdlPtr[i][j].mcs = 6;
                     }   
-                }else{
+                }else{//YXP TBD
                         sfSchdlPtr[i][j].action = SF_NO_ACTION;
                         sfSchdlPtr[i][j].nodeId = 0;  // who tx
                         if(sf0Num == 1){
                             sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
                         }else{
-                            sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_LAST);
+                            sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_SINGLE);//YXP SF1 with AGC
                         }
                         sfSchdlPtr[i][j].mcs = 6;
                 }
@@ -1562,12 +1564,16 @@ void init_tx_rx_sf_schdl(u8 sf0Num, u8 controlSubFrameNum,u8 maxNodeNum)
             /*! pre-allocate control subframe*/
             if(j >= sf0Num && j < sf0Num + controlSubFrameNum){
                 curNodeId = (controlFrameIdx + nodeNumAdj/2) % nodeNumAdj + 1;
+                curNodeId = (controlFrameIdx ) % nodeNumAdj + 1;//YXP
                 controlFrameIdx = controlFrameIdx + 1;
                 if(curNodeId <= maxNodeNum){
                     if(curNodeId == myNodeId){   //my control subframe,tx
                         sfSchdlPtr[i][j].action = SF_TX_DATA; //not specially define action type for control frame
-                                                              //now use (action==SF_TX_DATA && nodeId = 0xff) indicate control frame tx
+                                                              //now use (action==SF_TX_DATA && nodeId = 0xff) indicate control frame tx             
                         sfSchdlPtr[i][j].nodeId = 0xff;
+                        //sfSchdlPtr[i][j].action = SF_TX_CTRL_DATA;//YXP
+                        //sfSchdlPtr[i][j].nodeId = curNodeId;//YXP
+
                         sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
                         sfSchdlPtr[i][j].mcs = 6;
                     }else{                   //other node's control subframe,tx
@@ -1838,16 +1844,29 @@ void nw_resource_grant_init(u8 maxNodeNum)
   */
 void nw_resource_grant_fi_rx_hdl(void *msgBody)
 {
-    RX_NW_BANDWIDTH_FI_RX_IND_MSG_S *pFiMsg;
+    nwSduIndMsg_t        *pInd;
+    ctrl_msg_t           *pCtrl;
+    frameResourceInfos_t  fiLocal;
 
     if(msgBody == NULL)
     {
         return;
     }
 
-    pFiMsg = (RX_NW_BANDWIDTH_FI_RX_IND_MSG_S *)msgBody;
-    update_resourceAllocateTable(&pFiMsg->frameResourceInfos, 0);
-    update_frameInformation(&pFiMsg->frameResourceInfos, 0);
+    /* NW body from RX MAC is nwSduIndMsg_t: [macRxheader_t][ctrl_msg_t][payload].
+       The FI payload starts after the 4-byte MAC RX header and the 1-byte ctrl type.
+       Copy it out first: pCtrl->msgbody sits at an odd offset (unaligned u32 access). */
+    pInd  = (nwSduIndMsg_t *)msgBody;
+    pCtrl = (ctrl_msg_t *)(pInd->aucData);
+    if(pCtrl->msg_type != NW_BANDWIDTH_FI)
+    {
+        plLog(WARN, "FI rx: unexpected ctrl type %d, drop\r\n", pCtrl->msg_type);
+        return;
+    }
+    memcpy(&fiLocal, pCtrl->msgbody, sizeof(fiLocal));
+
+    update_resourceAllocateTable(&fiLocal, 0);
+    update_frameInformation(&fiLocal, 0);
     update_tx_rx_sf_schdl();
 }
 
