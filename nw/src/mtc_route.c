@@ -9,6 +9,9 @@ extern "C" {
 #include "nw_access.h"
 #include "nw_mtc.h"
 
+#undef THIS_MODULE
+#define THIS_MODULE MODULE_MTC_ROUTE
+
 Edge edges[MAX_EDGES];
 int head[MAX_VERTICES];
 int edge_count = 0;
@@ -776,19 +779,24 @@ void est_mtc_route_table()
         {
             set_backup_nexthop(m, (u8)backup->next_hop);
         }
+
+        plLog(INF, "mtc_route: dest=%d primary_nh=%d hop=%d cong=%d backup_nh=%d",
+              m, primary->next_hop, primary->hops, primary->congested_nodes,
+              (backup != NULL ? backup->next_hop : -1));
     }
 }
 
 /* 拥塞状态变化后：刷新各路径经停拥塞节点数，并重新优选主/备路径 */
 void mtc_route_refresh_for_congestion()
 {
+    plLog(INF, "mtc_route: congestion refresh");
     update_mtc_route_table_with_congestion();
     est_mtc_route_table();
 }
 
 void mtc_route(u32 conn_map[], u8 src)
 {
-
+    plLog(INF, "mtc_route: start src=%d", src);
 
     //create adjacent table.
     create_adjacent_mtc_edges_table(conn_map);
@@ -800,6 +808,8 @@ void mtc_route(u32 conn_map[], u8 src)
     mtc_select_nego_route();
 
     est_mtc_route_table();
+
+    plLog(INF, "mtc_route: done src=%d", src);
     return;
 }
 

@@ -219,16 +219,25 @@ void nwTaskEntry(ul32 taskInPara)
                         {
                             estab_router(topoPtr->connectMap, myNodeId);  // reestablish route table
                             topoPtr->updateFlag = 0;     //clear route update flag
+#ifdef NW_MTC_ROUTE_ENABLE
+                            /* 事件驱动：拓扑变化后立刻发起一次路由协商，降低收敛延迟 */
+                            mw_mtc_tx_route_nego_msg();
+#endif
                         }
                     }
 #ifdef NW_MTC_ROUTE_ENABLE
-                    /* MTC 周期协商 + 网络拥塞广播（入网后每 MTC_NEGO_PERIOD_SF 个子帧一次） */
+                    /* 周期兜底：拥塞广播(每 MTC_CONG_PERIOD_SF 子帧) + 路由协商(每 MTC_NEGO_PERIOD_SF 子帧) */
                     {
+                        static u32 mtcCongTick = 0;
                         static u32 mtcNegoTick = 0;
+                        if ((0 != get_own_node_id()) && (++mtcCongTick >= MTC_CONG_PERIOD_SF))
+                        {
+                            mtcCongTick = 0;
+                            nw_mtc_tx_net_congestion_msg();
+                        }
                         if ((0 != get_own_node_id()) && (++mtcNegoTick >= MTC_NEGO_PERIOD_SF))
                         {
                             mtcNegoTick = 0;
-                            nw_mtc_tx_net_congestion_msg();
                             mw_mtc_tx_route_nego_msg();
                         }
                     }
@@ -524,5 +533,4 @@ void nwTaskEntry(ul32 taskInPara)
     }
 
 }
-
 

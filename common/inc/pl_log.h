@@ -76,6 +76,8 @@ typedef enum {
 	
     MODULE_AT       = 24,
 
+    MODULE_MTC_ROUTE = 25,
+
     MODULE_MAX
 }SON_MODULE_E;
 

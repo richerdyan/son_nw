@@ -62,7 +62,8 @@ const char* moduleId[MODULE_MAX] =
     "Simu ",
     "Trace",
     "DBG  ",
-    "AT   "
+    "AT   ",
+    "MtcRt"
 };
 
 const char* dspModuleId[DSP_MODULE_LAST] =

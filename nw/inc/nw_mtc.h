@@ -25,7 +25,10 @@ extern "C" {
 
 #define NODE_NET_CONGESTION_THRESHOLD   90     
 #define MTC_ROUTE_NEGO_HEAD_LEN      8
-#define MTC_NEGO_PERIOD_SF           100     /* MTC 周期协商/拥塞广播间隔（子帧数） */
+/* 控制面周期（子帧数）：拥塞广播 100(100ms，对齐 TX MAC 拥塞窗)；
+ * 路由协商 320(1 超帧=320ms，事件驱动 + 周期兜底) */
+#define MTC_CONG_PERIOD_SF           100
+#define MTC_NEGO_PERIOD_SF           320
 
 typedef enum
 {

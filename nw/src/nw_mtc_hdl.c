@@ -12,6 +12,9 @@
 #include    "os_porting.h"
 #include    "node_infos_base.h"
 
+#undef THIS_MODULE
+#define THIS_MODULE MODULE_MTC_ROUTE
+
 nwMtcRouteNegoReqCtx_t  g_nwMtcRouteNegoReqCxt;
 nwMtcRouteNegoRespCtx_t g_nwMtcRouteNegoResqCxt[MAX_VERTICES];
 
@@ -320,6 +323,8 @@ int nw_mtc_tx_net_congestion_msg()
         msg_len += sizeof(nwMtcNodeCongSts_t);
     }
     
+    plLog(INF, "mtc_route: tx cong nodeNum=%d", netNodeCongStsMsgData.nodeNum);
+
     if(NW_OK != nw_mtc_tx_ctlmsg(NW_MTC_NET_CONGESTIION_IND, msg_len, &netNodeCongStsMsgData))
     {
 		plLog(ERR, "nw mtc tx ctlmsg(%d) failed", NW_MTC_NET_CONGESTIION_IND);        
@@ -447,6 +452,8 @@ int mw_mtc_tx_route_nego_msg()
     pRouteNegoMsgHead->routeNegoReqNodeNum = routeNegoReqNodeNum;
     pRouteNegoMsgHead->routeNegoRespNodeNum = routeNegoRespNodeNum;
 
+    plLog(INF, "mtc_route: tx nego reqNode=%d respNode=%d len=%d", routeNegoReqNodeNum, routeNegoRespNodeNum, msgLen);
+
     if(NW_OK != nw_mtc_tx_ctlmsg(NW_MTC_ROUTE_NEGO_MSG, msgLen, msgBuff))
     {
 		plLog(ERR, "nw mtc tx ctlmsg(%d) failed", NW_MTC_ROUTE_NEGO_MSG);        
@@ -487,6 +494,8 @@ void nw_mtc_rx_node_congestion_ind(void* pMsg)
         set_congested_node(ownNodeId - 1, NODE_NET_FREE);
     }
 
+    plLog(INF, "mtc_route: local cong own=%d status=%d", ownNodeId, get_node_congestion_status(ownNodeId - 1));
+
 #ifdef NW_MTC_ROUTE_ENABLE
     mtc_route_refresh_for_congestion();
 #endif
@@ -526,6 +535,8 @@ void nw_mtc_rx_net_congestion_ind(void *sduptr)
         set_congested_node(pMtcNodeCongSts->nodeId - 1, pMtcNodeCongSts->nodeCongSts);
     }
 
+    plLog(INF, "mtc_route: rx cong nodeNum=%d", pMtcNetCongestionIndMsg->nodeNum);
+
 #ifdef NW_MTC_ROUTE_ENABLE
     mtc_route_refresh_for_congestion();
 #endif
@@ -547,6 +558,9 @@ void nw_mtc_rx_route_nego_msg(void *sduptr)
     u8  ownNodeId = get_own_node_id();
     u8  *pMsgBuff = NULL;
     u8  routeCongestionResult = 0;
+#ifdef NW_MTC_ROUTE_ENABLE
+    u8  respCached = 0;
+#endif
     
     if(NW_OK != nw_mtc_check_rx_ctlmsg(sduptr))
     {
@@ -562,6 +576,8 @@ void nw_mtc_rx_route_nego_msg(void *sduptr)
     
     routeNegoReqNodeNum     = pRouteNegoMsgHead->routeNegoReqNodeNum;
     routeNegoRespNodeNum    = pRouteNegoMsgHead->routeNegoRespNodeNum;
+
+    plLog(INF, "mtc_route: rx nego reqNode=%d respNode=%d", routeNegoReqNodeNum, routeNegoRespNodeNum);
 
     for(int i = 0; i < routeNegoReqNodeNum; i++)
     {
@@ -584,13 +600,24 @@ void nw_mtc_rx_route_nego_msg(void *sduptr)
                (pRouteNegoReqInfo->pathBitMap & (1u << (ownNodeId - 1))))
             {
                 routeCongestionResult = nw_mtc_route_nego_req_proc(pRouteNegoReqInfo, pRouteNegoReqHead->nodeId);
-                nw_mtc_set_route_resp_ctxt(pRouteNegoReqHead, pRouteNegoReqInfo, routeCongestionResult);                       
+                nw_mtc_set_route_resp_ctxt(pRouteNegoReqHead, pRouteNegoReqInfo, routeCongestionResult);
+#ifdef NW_MTC_ROUTE_ENABLE
+                respCached = 1;
+#endif                       
             }
 
         }
 
     }
 
+
+#ifdef NW_MTC_ROUTE_ENABLE
+    /* 即时响应：收到新请求并缓存了响应后，立即发送，降低协商延迟 */
+    if (respCached)
+    {
+        mw_mtc_tx_route_nego_msg();
+    }
+#endif
 
     for(int i = 0; i < routeNegoRespNodeNum; i++)
     {
