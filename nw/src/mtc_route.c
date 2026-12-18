@@ -732,15 +732,58 @@ void est_mtc_route_table()
         {
             continue;
         }
-        
-        insert_route_entry(m, route_table[m][0].next_hop, route_table[m][0].hops);
 
-        /* 次优路径(下标1)作为备用下一跳接入转发回退；协商接通后再按 AVAILABLE 状态门控 */
-        if (route_counts[m] > 1)
+        /* 拥塞规避：按 (经停拥塞节点数升序, 跳数升序) 优选主路径 */
+        RouteEntry* primary = NULL;
+        RouteEntry* backup = NULL;
+
+        for (int j = 0; j < route_counts[m]; j++)
         {
-            set_backup_nexthop(m, route_table[m][1].next_hop);
+            RouteEntry* pe = &route_table[m][j];
+            if (NULL == primary ||
+                pe->congested_nodes < primary->congested_nodes ||
+                (pe->congested_nodes == primary->congested_nodes && pe->hops < primary->hops))
+            {
+                primary = pe;
+            }
+        }
+
+        if (NULL == primary)
+        {
+            continue;
+        }
+
+        /* 备用：next_hop 与主路径不同，按同样 (拥塞, 跳数) 排序取最优 */
+        for (int j = 0; j < route_counts[m]; j++)
+        {
+            RouteEntry* pe = &route_table[m][j];
+            if (pe == primary || pe->next_hop == primary->next_hop)
+            {
+                continue;
+            }
+
+            if (NULL == backup ||
+                pe->congested_nodes < backup->congested_nodes ||
+                (pe->congested_nodes == backup->congested_nodes && pe->hops < backup->hops))
+            {
+                backup = pe;
+            }
+        }
+
+        insert_route_entry(m, (u8)primary->next_hop, (u8)primary->hops);
+
+        if (NULL != backup)
+        {
+            set_backup_nexthop(m, (u8)backup->next_hop);
         }
     }
+}
+
+/* 拥塞状态变化后：刷新各路径经停拥塞节点数，并重新优选主/备路径 */
+void mtc_route_refresh_for_congestion()
+{
+    update_mtc_route_table_with_congestion();
+    est_mtc_route_table();
 }
 
 void mtc_route(u32 conn_map[], u8 src)

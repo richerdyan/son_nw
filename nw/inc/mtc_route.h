@@ -113,6 +113,7 @@ void    mtc_select_nego_route();
 RouteEntry* getRouteEntry(u8 dstNodeId, u8 routeIdx);
 nodeMtcRouteEntryList   *get_node_mtc_route_list(u8 nodeId);
 void set_route_entry_status(u8 dstNodeID, u16 routeIdx, u32 status);
+void mtc_route_refresh_for_congestion(void);
 
 
 extern  void insert_route_entry(u8 dest_node, u8 next_hop, u8 hop_count);

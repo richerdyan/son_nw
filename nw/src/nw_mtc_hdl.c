@@ -486,7 +486,11 @@ void nw_mtc_rx_node_congestion_ind(void* pMsg)
     {
         set_congested_node(ownNodeId - 1, NODE_NET_FREE);
     }
-    
+
+#ifdef NW_MTC_ROUTE_ENABLE
+    mtc_route_refresh_for_congestion();
+#endif
+
     return;
 }
 
@@ -521,7 +525,11 @@ void nw_mtc_rx_net_congestion_ind(void *sduptr)
         }
         set_congested_node(pMtcNodeCongSts->nodeId - 1, pMtcNodeCongSts->nodeCongSts);
     }
-    
+
+#ifdef NW_MTC_ROUTE_ENABLE
+    mtc_route_refresh_for_congestion();
+#endif
+
 	return;
 
 }
